@@ -35,9 +35,17 @@ build/
 .DS_Store
 Thumbs.db
 
+# Frontend dependencies and build artifacts
+node_modules/
+frontend/dist/
+
 # Local logs and temporary generated outputs
 logs/
 *.log
 tmp/
 *.tmp
 outputs/
+local_storage/
+*.db
+*.sqlite
+*.sqlite3

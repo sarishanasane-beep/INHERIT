@@ -1,0 +1,108 @@
+"""FastAPI application factory and middleware for INHERIT."""
+
+from __future__ import annotations
+
+import time
+import uuid
+from collections import defaultdict, deque
+
+from fastapi import FastAPI, HTTPException, Request
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
+
+import backend.app.models  # noqa: F401
+from backend.app.api.v1.router import api_v1_router
+from backend.app.core.config import Settings, get_settings
+from backend.app.core.errors import (
+    AppError,
+    app_error_handler,
+    build_error_payload,
+    http_exception_handler,
+    unhandled_exception_handler,
+)
+from backend.app.core.logging import configure_logging, request_id_ctx
+from backend.app.db.base import Base
+from backend.app.db.session import create_db_engine, create_session_factory
+
+
+def create_app(
+    settings: Settings | None = None,
+    *,
+    init_sqlite_schema: bool = False,
+) -> FastAPI:
+    """Construct and configure the INHERIT FastAPI application."""
+    cfg = settings or get_settings()
+    logger = configure_logging(cfg.inherit_log_level)
+
+    engine = create_db_engine(cfg.database_url)
+    if init_sqlite_schema and cfg.database_url.startswith("sqlite"):
+        Base.metadata.create_all(bind=engine)
+    session_factory = create_session_factory(engine)
+
+    app = FastAPI(
+        title="INHERIT API",
+        version="0.2.0",
+        description="AI-powered project knowledge continuity and team handover platform",
+    )
+    app.state.settings = cfg
+    app.state.engine = engine
+    app.state.session_factory = session_factory
+
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=cfg.cors_origins_list(),
+        allow_credentials=True,
+        allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
+        allow_headers=["Authorization", "Content-Type", "X-Request-ID"],
+    )
+
+    rate_buckets: dict[str, deque[float]] = defaultdict(deque)
+    rate_limit = 300 if cfg.inherit_env in {"development", "test"} else 120
+
+    @app.middleware("http")
+    async def request_context_and_rate_limit(request: Request, call_next):
+        req_id = request.headers.get("X-Request-ID") or str(uuid.uuid4())
+        request_id_ctx.set(req_id)
+
+        client_ip = request.client.host if request.client else "unknown"
+        now = time.monotonic()
+        bucket = rate_buckets[client_ip]
+        while bucket and now - bucket[0] > 60.0:
+            bucket.popleft()
+        if len(bucket) >= rate_limit:
+            return JSONResponse(
+                status_code=429,
+                content=build_error_payload("rate_limited", "Too many requests."),
+                headers={"X-Request-ID": req_id},
+            )
+        bucket.append(now)
+
+        start = time.perf_counter()
+        response = await call_next(request)
+        duration_ms = round((time.perf_counter() - start) * 1000.0, 2)
+        response.headers["X-Request-ID"] = req_id
+        response.headers["X-Content-Type-Options"] = "nosniff"
+        response.headers["X-Frame-Options"] = "DENY"
+        logger.info(
+            "http_request",
+            extra={
+                "extra_fields": {
+                    "method": request.method,
+                    "path": request.url.path,
+                    "status_code": response.status_code,
+                    "duration_ms": duration_ms,
+                }
+            },
+        )
+        request_id_ctx.set(None)
+        return response
+
+    app.add_exception_handler(AppError, app_error_handler)
+    app.add_exception_handler(HTTPException, http_exception_handler)
+    app.add_exception_handler(Exception, unhandled_exception_handler)
+    app.include_router(api_v1_router)
+
+    return app
+
+
+app = create_app(init_sqlite_schema=True)

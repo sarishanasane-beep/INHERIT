@@ -1,0 +1,1073 @@
+"""Project workspace routes: tasks, conversations, documents, decisions, questions, Code Map, GitHub."""
+
+from __future__ import annotations
+
+import json
+
+from fastapi import APIRouter, Depends, File, Form, Query, Response, UploadFile
+from sqlalchemy import select
+from sqlalchemy.orm import Session
+
+from backend.app.api.deps import activate_tenant_context, get_current_user, get_db
+from backend.app.core.errors import ConflictError, ForbiddenError, NotFoundError
+from backend.app.integrations.github_public import fetch_public_github_metadata
+from backend.app.integrations.storage import build_object_storage
+from backend.app.models.collaboration import (
+    Conversation,
+    Message,
+    Task,
+    TaskDependency,
+    TaskHistory,
+)
+from backend.app.models.knowledge import (
+    CodeComponent,
+    CodeRelationship,
+    Document,
+    OpenQuestion,
+    SourceRecordModel,
+    TechnicalDecision,
+)
+from backend.app.models.operations import IntegrationConnection
+from backend.app.models.tenancy import Project, User
+from backend.app.repositories.tenant import get_scoped_or_404
+from backend.app.schemas.api import (
+    CodeComponentCreate,
+    CodeRelationshipCreate,
+    ConversationCreate,
+    ConversationOut,
+    DecisionCreate,
+    DecisionOut,
+    DocumentOut,
+    MessageCreate,
+    MessageOut,
+    PublicGitHubConnectRequest,
+    QuestionCreate,
+    QuestionOut,
+    QuestionUpdate,
+    TaskCreate,
+    TaskDependencyCreate,
+    TaskHistoryOut,
+    TaskOut,
+    TaskUpdate,
+)
+from backend.app.security.rbac import (
+    PROJECT_ADMIN_ROLES,
+    PROJECT_STANDARD_ROLES,
+    PROJECT_WRITE_ROLES,
+    require_project_member,
+)
+from backend.app.security.url_safety import validate_public_github_url
+from backend.app.services.audit import create_notification, record_audit_log
+from backend.app.services.document_service import (
+    download_project_document,
+    list_document_versions,
+    upload_project_document,
+)
+
+router = APIRouter(prefix="/organizations/{organization_id}/projects/{project_id}")
+
+
+@router.get("/overview")
+def get_project_overview(
+    organization_id: str,
+    project_id: str,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> dict:
+    member = require_project_member(
+        db, organization_id, project_id, current_user, allowed_roles=PROJECT_STANDARD_ROLES
+    )
+    activate_tenant_context(db, organization_id)
+
+    project = get_scoped_or_404(db, Project, project_id, organization_id)
+    tasks = db.scalars(
+        select(Task).where(Task.organization_id == organization_id, Task.project_id == project_id)
+    ).all()
+    decisions = db.scalars(
+        select(TechnicalDecision).where(
+            TechnicalDecision.organization_id == organization_id,
+            TechnicalDecision.project_id == project_id,
+        )
+    ).all()
+    questions = db.scalars(
+        select(OpenQuestion).where(
+            OpenQuestion.organization_id == organization_id,
+            OpenQuestion.project_id == project_id,
+        )
+    ).all()
+    docs = db.scalars(
+        select(Document).where(
+            Document.organization_id == organization_id,
+            Document.project_id == project_id,
+        )
+    ).all()
+    return {
+        "project": {
+            "id": project.id,
+            "name": project.name,
+            "slug": project.slug,
+            "description": project.description,
+            "goals": project.goals,
+            "tech_stack": project.tech_stack,
+            "status": project.status,
+            "repository_url": project.repository_url,
+            "your_role": member.role,
+        },
+        "counts": {
+            "tasks_total": len(tasks),
+            "tasks_active": sum(1 for t in tasks if t.status in {"to_do", "in_progress", "in_review"}),
+            "tasks_blocked": sum(1 for t in tasks if t.status == "blocked"),
+            "decisions": len(decisions),
+            "open_questions": sum(1 for q in questions if q.status in {"open", "in_progress"}),
+            "documents": len(docs),
+        },
+    }
+
+
+@router.post("/tasks", response_model=TaskOut, status_code=201)
+def create_task(
+    organization_id: str,
+    project_id: str,
+    payload: TaskCreate,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> TaskOut:
+    require_project_member(
+        db, organization_id, project_id, current_user, allowed_roles=PROJECT_WRITE_ROLES
+    )
+    activate_tenant_context(db, organization_id)
+
+    task = Task(
+        organization_id=organization_id,
+        project_id=project_id,
+        title=payload.title.strip(),
+        description=payload.description,
+        status=payload.status.value,
+        priority=payload.priority,
+        assignee_user_id=payload.assignee_user_id,
+        creator_user_id=current_user.id,
+    )
+    db.add(task)
+    db.flush()
+
+    db.add(
+        TaskHistory(
+            organization_id=organization_id,
+            project_id=project_id,
+            task_id=task.id,
+            actor_user_id=current_user.id,
+            field_name="created",
+            old_value=None,
+            new_value=task.status,
+        )
+    )
+    db.add(
+        SourceRecordModel(
+            organization_id=organization_id,
+            project_id=project_id,
+            source_type="task",
+            title=f"Task: {task.title}",
+            content=f"Task '{task.title}' (status={task.status}, priority={task.priority}): {task.description}",
+            version="1.0",
+            origin="observed_in_record",
+            external_ref=task.id,
+        )
+    )
+    if task.assignee_user_id and task.assignee_user_id != current_user.id:
+        create_notification(
+            db,
+            organization_id,
+            task.assignee_user_id,
+            "task_assigned",
+            "task",
+            task.id,
+            f"Task assigned: {task.title}",
+            project_id=project_id,
+        )
+    return TaskOut(
+        id=task.id,
+        organization_id=task.organization_id,
+        project_id=task.project_id,
+        title=task.title,
+        description=task.description,
+        status=task.status,
+        priority=task.priority,
+        assignee_user_id=task.assignee_user_id,
+        creator_user_id=task.creator_user_id,
+        created_at=task.created_at,
+        updated_at=task.updated_at,
+    )
+
+
+@router.get("/tasks", response_model=list[TaskOut])
+def list_tasks(
+    organization_id: str,
+    project_id: str,
+    status_filter: str | None = Query(default=None),
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> list[TaskOut]:
+    require_project_member(
+        db, organization_id, project_id, current_user, allowed_roles=PROJECT_STANDARD_ROLES
+    )
+    activate_tenant_context(db, organization_id)
+
+    stmt = select(Task).where(Task.organization_id == organization_id, Task.project_id == project_id)
+    if status_filter:
+        stmt = stmt.where(Task.status == status_filter)
+    tasks = db.scalars(stmt.order_by(Task.created_at.desc())).all()
+    return [
+        TaskOut(
+            id=t.id,
+            organization_id=t.organization_id,
+            project_id=t.project_id,
+            title=t.title,
+            description=t.description,
+            status=t.status,
+            priority=t.priority,
+            assignee_user_id=t.assignee_user_id,
+            creator_user_id=t.creator_user_id,
+            created_at=t.created_at,
+            updated_at=t.updated_at,
+        )
+        for t in tasks
+    ]
+
+
+@router.patch("/tasks/{task_id}", response_model=TaskOut)
+def update_task(
+    organization_id: str,
+    project_id: str,
+    task_id: str,
+    payload: TaskUpdate,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> TaskOut:
+    require_project_member(
+        db, organization_id, project_id, current_user, allowed_roles=PROJECT_WRITE_ROLES
+    )
+    activate_tenant_context(db, organization_id)
+
+    task = get_scoped_or_404(db, Task, task_id, organization_id, project_id, "Task not found.")
+    updates = payload.model_dump(exclude_unset=True)
+    for field, new_val in updates.items():
+        if field == "status" and new_val is not None:
+            new_val = new_val.value
+        old_val = getattr(task, field)
+        if old_val != new_val:
+            setattr(task, field, new_val)
+            db.add(
+                TaskHistory(
+                    organization_id=organization_id,
+                    project_id=project_id,
+                    task_id=task.id,
+                    actor_user_id=current_user.id,
+                    field_name=field,
+                    old_value=str(old_val) if old_val is not None else None,
+                    new_value=str(new_val) if new_val is not None else None,
+                )
+            )
+    db.flush()
+    return TaskOut(
+        id=task.id,
+        organization_id=task.organization_id,
+        project_id=task.project_id,
+        title=task.title,
+        description=task.description,
+        status=task.status,
+        priority=task.priority,
+        assignee_user_id=task.assignee_user_id,
+        creator_user_id=task.creator_user_id,
+        created_at=task.created_at,
+        updated_at=task.updated_at,
+    )
+
+
+@router.get("/tasks/{task_id}/history", response_model=list[TaskHistoryOut])
+def get_task_history(
+    organization_id: str,
+    project_id: str,
+    task_id: str,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> list[TaskHistoryOut]:
+    require_project_member(
+        db, organization_id, project_id, current_user, allowed_roles=PROJECT_STANDARD_ROLES
+    )
+    activate_tenant_context(db, organization_id)
+    get_scoped_or_404(db, Task, task_id, organization_id, project_id, "Task not found.")
+    rows = db.scalars(
+        select(TaskHistory)
+        .where(
+            TaskHistory.organization_id == organization_id,
+            TaskHistory.project_id == project_id,
+            TaskHistory.task_id == task_id,
+        )
+        .order_by(TaskHistory.created_at.asc())
+    ).all()
+    return [
+        TaskHistoryOut(
+            id=r.id,
+            task_id=r.task_id,
+            actor_user_id=r.actor_user_id,
+            field_name=r.field_name,
+            old_value=r.old_value,
+            new_value=r.new_value,
+            created_at=r.created_at,
+        )
+        for r in rows
+    ]
+
+
+@router.post("/tasks/{task_id}/dependencies", status_code=201)
+def add_task_dependency(
+    organization_id: str,
+    project_id: str,
+    task_id: str,
+    payload: TaskDependencyCreate,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> dict[str, str]:
+    require_project_member(
+        db, organization_id, project_id, current_user, allowed_roles=PROJECT_WRITE_ROLES
+    )
+    activate_tenant_context(db, organization_id)
+
+    if task_id == payload.depends_on_task_id:
+        raise ConflictError("A task cannot depend on itself.")
+    get_scoped_or_404(db, Task, task_id, organization_id, project_id, "Task not found.")
+    get_scoped_or_404(
+        db, Task, payload.depends_on_task_id, organization_id, project_id, "Dependency task not found."
+    )
+    dep = TaskDependency(
+        organization_id=organization_id,
+        project_id=project_id,
+        task_id=task_id,
+        depends_on_task_id=payload.depends_on_task_id,
+    )
+    db.add(dep)
+    db.flush()
+    return {"id": dep.id, "task_id": task_id, "depends_on_task_id": payload.depends_on_task_id}
+
+
+@router.post("/conversations", response_model=ConversationOut, status_code=201)
+def create_conversation(
+    organization_id: str,
+    project_id: str,
+    payload: ConversationCreate,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> ConversationOut:
+    require_project_member(
+        db, organization_id, project_id, current_user, allowed_roles=PROJECT_WRITE_ROLES
+    )
+    activate_tenant_context(db, organization_id)
+
+    convo = Conversation(
+        organization_id=organization_id,
+        project_id=project_id,
+        title=payload.title.strip(),
+        visibility=payload.visibility,
+        owner_user_id=current_user.id,
+    )
+    db.add(convo)
+    db.flush()
+    return ConversationOut(
+        id=convo.id,
+        organization_id=convo.organization_id,
+        project_id=convo.project_id,
+        title=convo.title,
+        visibility=convo.visibility,
+        owner_user_id=convo.owner_user_id,
+        created_at=convo.created_at,
+    )
+
+
+@router.get("/conversations", response_model=list[ConversationOut])
+def list_conversations(
+    organization_id: str,
+    project_id: str,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> list[ConversationOut]:
+    require_project_member(
+        db, organization_id, project_id, current_user, allowed_roles=PROJECT_STANDARD_ROLES
+    )
+    activate_tenant_context(db, organization_id)
+
+    rows = db.scalars(
+        select(Conversation)
+        .where(
+            Conversation.organization_id == organization_id,
+            Conversation.project_id == project_id,
+        )
+        .order_by(Conversation.created_at.desc())
+    ).all()
+    # Enforce privacy: private_ai threads belong strictly to owner_user_id.
+    visible = [
+        c
+        for c in rows
+        if c.visibility == "project_shared" or c.owner_user_id == current_user.id
+    ]
+    return [
+        ConversationOut(
+            id=c.id,
+            organization_id=c.organization_id,
+            project_id=c.project_id,
+            title=c.title,
+            visibility=c.visibility,
+            owner_user_id=c.owner_user_id,
+            created_at=c.created_at,
+        )
+        for c in visible
+    ]
+
+
+@router.get("/conversations/{conversation_id}/messages", response_model=list[MessageOut])
+def list_messages(
+    organization_id: str,
+    project_id: str,
+    conversation_id: str,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> list[MessageOut]:
+    require_project_member(
+        db, organization_id, project_id, current_user, allowed_roles=PROJECT_STANDARD_ROLES
+    )
+    activate_tenant_context(db, organization_id)
+
+    convo = get_scoped_or_404(
+        db, Conversation, conversation_id, organization_id, project_id, "Conversation not found."
+    )
+    if convo.visibility == "private_ai" and convo.owner_user_id != current_user.id:
+        raise ForbiddenError("Private AI conversations are accessible only to their owner.")
+
+    msgs = db.scalars(
+        select(Message)
+        .where(
+            Message.organization_id == organization_id,
+            Message.project_id == project_id,
+            Message.conversation_id == conversation_id,
+        )
+        .order_by(Message.created_at.asc())
+    ).all()
+    return [
+        MessageOut(
+            id=m.id,
+            conversation_id=m.conversation_id,
+            author_user_id=m.author_user_id,
+            role=m.role,
+            content=m.content,
+            citations=json.loads(m.citations_json or "[]"),
+            uncertainty_note=m.uncertainty_note,
+            shared_to_project=m.shared_to_project,
+            created_at=m.created_at,
+        )
+        for m in msgs
+    ]
+
+
+@router.post("/conversations/{conversation_id}/messages", response_model=MessageOut, status_code=201)
+def post_message(
+    organization_id: str,
+    project_id: str,
+    conversation_id: str,
+    payload: MessageCreate,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> MessageOut:
+    require_project_member(
+        db, organization_id, project_id, current_user, allowed_roles=PROJECT_WRITE_ROLES
+    )
+    activate_tenant_context(db, organization_id)
+
+    convo = get_scoped_or_404(
+        db, Conversation, conversation_id, organization_id, project_id, "Conversation not found."
+    )
+    if convo.visibility == "private_ai" and convo.owner_user_id != current_user.id:
+        raise ForbiddenError("Cannot post to another member's private AI conversation.")
+
+    msg = Message(
+        organization_id=organization_id,
+        project_id=project_id,
+        conversation_id=convo.id,
+        author_user_id=current_user.id,
+        role="user",
+        content=payload.content,
+    )
+    db.add(msg)
+    db.flush()
+    return MessageOut(
+        id=msg.id,
+        conversation_id=msg.conversation_id,
+        author_user_id=msg.author_user_id,
+        role=msg.role,
+        content=msg.content,
+        citations=[],
+        uncertainty_note=None,
+        shared_to_project=msg.shared_to_project,
+        created_at=msg.created_at,
+    )
+
+
+@router.post("/documents", response_model=DocumentOut, status_code=201)
+async def upload_document(
+    organization_id: str,
+    project_id: str,
+    file: UploadFile = File(...),
+    title: str | None = Form(default=None),
+    description: str = Form(default=""),
+    document_type: str = Form(default="technical_doc"),
+    existing_document_id: str | None = Form(default=None),
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> DocumentOut:
+    require_project_member(
+        db, organization_id, project_id, current_user, allowed_roles=PROJECT_WRITE_ROLES
+    )
+    activate_tenant_context(db, organization_id)
+
+    raw_bytes = await file.read()
+    storage = build_object_storage()
+    doc, _, _ = upload_project_document(
+        db=db,
+        storage=storage,
+        organization_id=organization_id,
+        project_id=project_id,
+        user_id=current_user.id,
+        filename=file.filename or "",
+        content_type=file.content_type,
+        data=raw_bytes,
+        title=title,
+        description=description,
+        document_type=document_type,
+        existing_document_id=existing_document_id,
+    )
+    return DocumentOut(
+        id=doc.id,
+        organization_id=doc.organization_id,
+        project_id=doc.project_id,
+        title=doc.title,
+        description=doc.description,
+        document_type=doc.document_type,
+        current_version=doc.current_version,
+        mime_type=doc.mime_type,
+        file_size=doc.file_size,
+        checksum=doc.checksum,
+        processing_status=doc.processing_status,
+        created_at=doc.created_at,
+    )
+
+
+@router.get("/documents", response_model=list[DocumentOut])
+def list_documents(
+    organization_id: str,
+    project_id: str,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> list[DocumentOut]:
+    require_project_member(
+        db, organization_id, project_id, current_user, allowed_roles=PROJECT_STANDARD_ROLES
+    )
+    activate_tenant_context(db, organization_id)
+
+    docs = db.scalars(
+        select(Document)
+        .where(Document.organization_id == organization_id, Document.project_id == project_id)
+        .order_by(Document.created_at.desc())
+    ).all()
+    return [
+        DocumentOut(
+            id=d.id,
+            organization_id=d.organization_id,
+            project_id=d.project_id,
+            title=d.title,
+            description=d.description,
+            document_type=d.document_type,
+            current_version=d.current_version,
+            mime_type=d.mime_type,
+            file_size=d.file_size,
+            checksum=d.checksum,
+            processing_status=d.processing_status,
+            created_at=d.created_at,
+        )
+        for d in docs
+    ]
+
+
+@router.get("/documents/{document_id}/versions")
+def get_document_versions(
+    organization_id: str,
+    project_id: str,
+    document_id: str,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> list[dict]:
+    require_project_member(
+        db, organization_id, project_id, current_user, allowed_roles=PROJECT_STANDARD_ROLES
+    )
+    activate_tenant_context(db, organization_id)
+    versions = list_document_versions(db, organization_id, project_id, document_id)
+    return [
+        {
+            "id": v.id,
+            "version_number": v.version_number,
+            "checksum": v.checksum,
+            "file_size": v.file_size,
+            "created_at": v.created_at,
+        }
+        for v in versions
+    ]
+
+
+@router.get("/documents/{document_id}/download")
+def download_document(
+    organization_id: str,
+    project_id: str,
+    document_id: str,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> Response:
+    require_project_member(
+        db, organization_id, project_id, current_user, allowed_roles=PROJECT_STANDARD_ROLES
+    )
+    activate_tenant_context(db, organization_id)
+
+    storage = build_object_storage()
+    doc, data = download_project_document(db, storage, organization_id, project_id, document_id)
+    return Response(
+        content=data,
+        media_type="application/octet-stream",
+        headers={
+            "Content-Disposition": f'attachment; filename="{doc.id}"',
+            "X-Content-Type-Options": "nosniff",
+        },
+    )
+
+
+@router.post("/decisions", response_model=DecisionOut, status_code=201)
+def create_decision(
+    organization_id: str,
+    project_id: str,
+    payload: DecisionCreate,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> DecisionOut:
+    require_project_member(
+        db, organization_id, project_id, current_user, allowed_roles=PROJECT_WRITE_ROLES
+    )
+    activate_tenant_context(db, organization_id)
+
+    decision = TechnicalDecision(
+        organization_id=organization_id,
+        project_id=project_id,
+        title=payload.title.strip(),
+        context=payload.context,
+        problem=payload.problem,
+        alternatives_json=json.dumps(payload.alternatives),
+        chosen_solution=payload.chosen_solution,
+        rationale=payload.rationale,
+        consequences=payload.consequences,
+        status=payload.status,
+        author_user_id=current_user.id,
+        supporting_source_ids_json=json.dumps(payload.supporting_source_ids),
+    )
+    db.add(decision)
+    db.flush()
+    db.add(
+        SourceRecordModel(
+            organization_id=organization_id,
+            project_id=project_id,
+            source_type="decision",
+            title=f"Decision: {decision.title}",
+            content=(
+                f"Decision '{decision.title}' ({decision.status}): {decision.chosen_solution}. "
+                f"Rationale: {decision.rationale}"
+            ),
+            version="1.0",
+            origin="stated_by_member",
+            external_ref=decision.id,
+        )
+    )
+    return DecisionOut(
+        id=decision.id,
+        organization_id=decision.organization_id,
+        project_id=decision.project_id,
+        title=decision.title,
+        context=decision.context,
+        problem=decision.problem,
+        alternatives=payload.alternatives,
+        chosen_solution=decision.chosen_solution,
+        rationale=decision.rationale,
+        consequences=decision.consequences,
+        status=decision.status,
+        author_user_id=decision.author_user_id,
+        supporting_source_ids=payload.supporting_source_ids,
+        created_at=decision.created_at,
+    )
+
+
+@router.get("/decisions", response_model=list[DecisionOut])
+def list_decisions(
+    organization_id: str,
+    project_id: str,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> list[DecisionOut]:
+    require_project_member(
+        db, organization_id, project_id, current_user, allowed_roles=PROJECT_STANDARD_ROLES
+    )
+    activate_tenant_context(db, organization_id)
+
+    rows = db.scalars(
+        select(TechnicalDecision)
+        .where(
+            TechnicalDecision.organization_id == organization_id,
+            TechnicalDecision.project_id == project_id,
+        )
+        .order_by(TechnicalDecision.created_at.desc())
+    ).all()
+    return [
+        DecisionOut(
+            id=d.id,
+            organization_id=d.organization_id,
+            project_id=d.project_id,
+            title=d.title,
+            context=d.context,
+            problem=d.problem,
+            alternatives=json.loads(d.alternatives_json or "[]"),
+            chosen_solution=d.chosen_solution,
+            rationale=d.rationale,
+            consequences=d.consequences,
+            status=d.status,
+            author_user_id=d.author_user_id,
+            supporting_source_ids=json.loads(d.supporting_source_ids_json or "[]"),
+            created_at=d.created_at,
+        )
+        for d in rows
+    ]
+
+
+@router.post("/questions", response_model=QuestionOut, status_code=201)
+def create_open_question(
+    organization_id: str,
+    project_id: str,
+    payload: QuestionCreate,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> QuestionOut:
+    require_project_member(
+        db, organization_id, project_id, current_user, allowed_roles=PROJECT_WRITE_ROLES
+    )
+    activate_tenant_context(db, organization_id)
+
+    q = OpenQuestion(
+        organization_id=organization_id,
+        project_id=project_id,
+        question=payload.question.strip(),
+        description=payload.description,
+        priority=payload.priority,
+        assigned_user_id=payload.assigned_user_id,
+        supporting_source_ids_json=json.dumps(payload.supporting_source_ids),
+    )
+    db.add(q)
+    db.flush()
+    return QuestionOut(
+        id=q.id,
+        organization_id=q.organization_id,
+        project_id=q.project_id,
+        question=q.question,
+        description=q.description,
+        status=q.status,
+        priority=q.priority,
+        assigned_user_id=q.assigned_user_id,
+        resolution_summary=q.resolution_summary,
+        supporting_source_ids=payload.supporting_source_ids,
+        created_at=q.created_at,
+    )
+
+
+@router.get("/questions", response_model=list[QuestionOut])
+def list_open_questions(
+    organization_id: str,
+    project_id: str,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> list[QuestionOut]:
+    require_project_member(
+        db, organization_id, project_id, current_user, allowed_roles=PROJECT_STANDARD_ROLES
+    )
+    activate_tenant_context(db, organization_id)
+
+    rows = db.scalars(
+        select(OpenQuestion)
+        .where(
+            OpenQuestion.organization_id == organization_id,
+            OpenQuestion.project_id == project_id,
+        )
+        .order_by(OpenQuestion.created_at.desc())
+    ).all()
+    return [
+        QuestionOut(
+            id=q.id,
+            organization_id=q.organization_id,
+            project_id=q.project_id,
+            question=q.question,
+            description=q.description,
+            status=q.status,
+            priority=q.priority,
+            assigned_user_id=q.assigned_user_id,
+            resolution_summary=q.resolution_summary,
+            supporting_source_ids=json.loads(q.supporting_source_ids_json or "[]"),
+            created_at=q.created_at,
+        )
+        for q in rows
+    ]
+
+
+@router.patch("/questions/{question_id}", response_model=QuestionOut)
+def update_open_question(
+    organization_id: str,
+    project_id: str,
+    question_id: str,
+    payload: QuestionUpdate,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> QuestionOut:
+    require_project_member(
+        db, organization_id, project_id, current_user, allowed_roles=PROJECT_WRITE_ROLES
+    )
+    activate_tenant_context(db, organization_id)
+
+    q = get_scoped_or_404(
+        db, OpenQuestion, question_id, organization_id, project_id, "Open question not found."
+    )
+    for field, val in payload.model_dump(exclude_unset=True).items():
+        setattr(q, field, val)
+    db.flush()
+    return QuestionOut(
+        id=q.id,
+        organization_id=q.organization_id,
+        project_id=q.project_id,
+        question=q.question,
+        description=q.description,
+        status=q.status,
+        priority=q.priority,
+        assigned_user_id=q.assigned_user_id,
+        resolution_summary=q.resolution_summary,
+        supporting_source_ids=json.loads(q.supporting_source_ids_json or "[]"),
+        created_at=q.created_at,
+    )
+
+
+@router.post("/code-map/components", status_code=201)
+def create_code_component(
+    organization_id: str,
+    project_id: str,
+    payload: CodeComponentCreate,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> dict:
+    require_project_member(
+        db, organization_id, project_id, current_user, allowed_roles=PROJECT_WRITE_ROLES
+    )
+    activate_tenant_context(db, organization_id)
+
+    comp = CodeComponent(
+        organization_id=organization_id,
+        project_id=project_id,
+        name=payload.name.strip(),
+        component_type=payload.component_type,
+        repo_path=payload.repo_path,
+        description=payload.description,
+        owner_user_id=payload.owner_user_id,
+        source_ref="manual_registration",
+    )
+    db.add(comp)
+    db.flush()
+    return {
+        "id": comp.id,
+        "name": comp.name,
+        "component_type": comp.component_type,
+        "repo_path": comp.repo_path,
+        "description": comp.description,
+        "owner_user_id": comp.owner_user_id,
+        "source_ref": comp.source_ref,
+    }
+
+
+@router.post("/code-map/relationships", status_code=201)
+def create_code_relationship(
+    organization_id: str,
+    project_id: str,
+    payload: CodeRelationshipCreate,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> dict:
+    require_project_member(
+        db, organization_id, project_id, current_user, allowed_roles=PROJECT_WRITE_ROLES
+    )
+    activate_tenant_context(db, organization_id)
+
+    get_scoped_or_404(
+        db, CodeComponent, payload.source_component_id, organization_id, project_id, "Source component not found."
+    )
+    get_scoped_or_404(
+        db, CodeComponent, payload.target_component_id, organization_id, project_id, "Target component not found."
+    )
+    rel = CodeRelationship(
+        organization_id=organization_id,
+        project_id=project_id,
+        source_component_id=payload.source_component_id,
+        target_component_id=payload.target_component_id,
+        relationship_type=payload.relationship_type,
+        evidence_source_id=payload.evidence_source_id,
+    )
+    db.add(rel)
+    db.flush()
+    return {
+        "id": rel.id,
+        "source_component_id": rel.source_component_id,
+        "target_component_id": rel.target_component_id,
+        "relationship_type": rel.relationship_type,
+        "evidence_source_id": rel.evidence_source_id,
+    }
+
+
+@router.get("/code-map")
+def get_code_map(
+    organization_id: str,
+    project_id: str,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> dict:
+    require_project_member(
+        db, organization_id, project_id, current_user, allowed_roles=PROJECT_STANDARD_ROLES
+    )
+    activate_tenant_context(db, organization_id)
+
+    components = db.scalars(
+        select(CodeComponent).where(
+            CodeComponent.organization_id == organization_id,
+            CodeComponent.project_id == project_id,
+        )
+    ).all()
+    relationships = db.scalars(
+        select(CodeRelationship).where(
+            CodeRelationship.organization_id == organization_id,
+            CodeRelationship.project_id == project_id,
+        )
+    ).all()
+    return {
+        "components": [
+            {
+                "id": c.id,
+                "name": c.name,
+                "component_type": c.component_type,
+                "repo_path": c.repo_path,
+                "description": c.description,
+                "owner_user_id": c.owner_user_id,
+                "source_ref": c.source_ref,
+            }
+            for c in components
+        ],
+        "relationships": [
+            {
+                "id": r.id,
+                "source_component_id": r.source_component_id,
+                "target_component_id": r.target_component_id,
+                "relationship_type": r.relationship_type,
+                "evidence_source_id": r.evidence_source_id,
+            }
+            for r in relationships
+        ],
+        "limitations": [
+            "MVP Code Map reflects manually registered components and public repository metadata only.",
+            "No automated static AST dependency scan has been executed.",
+        ],
+    }
+
+
+@router.post("/integrations/github", status_code=201)
+def connect_public_github_repo(
+    organization_id: str,
+    project_id: str,
+    payload: PublicGitHubConnectRequest,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> dict:
+    require_project_member(
+        db, organization_id, project_id, current_user, allowed_roles=PROJECT_ADMIN_ROLES
+    )
+    activate_tenant_context(db, organization_id)
+
+    normalized_url = validate_public_github_url(payload.repo_url)
+    project = get_scoped_or_404(db, Project, project_id, organization_id)
+    project.repository_url = normalized_url
+
+    conn = IntegrationConnection(
+        organization_id=organization_id,
+        project_id=project_id,
+        provider="github_public",
+        repo_url=normalized_url,
+        branch=payload.branch,
+        status="configured",
+    )
+    db.add(conn)
+    db.flush()
+    record_audit_log(
+        db,
+        organization_id,
+        current_user.id,
+        "integration.github_connected",
+        "integration_connection",
+        conn.id,
+        project_id=project_id,
+        metadata={"repo_url": normalized_url},
+    )
+    return {
+        "id": conn.id,
+        "provider": conn.provider,
+        "repo_url": conn.repo_url,
+        "branch": conn.branch,
+        "status": conn.status,
+    }
+
+
+@router.post("/integrations/github/{connection_id}/sync")
+def sync_public_github_repo(
+    organization_id: str,
+    project_id: str,
+    connection_id: str,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> dict:
+    require_project_member(
+        db, organization_id, project_id, current_user, allowed_roles=PROJECT_ADMIN_ROLES
+    )
+    activate_tenant_context(db, organization_id)
+
+    conn = get_scoped_or_404(
+        db,
+        IntegrationConnection,
+        connection_id,
+        organization_id,
+        project_id,
+        "Integration connection not found.",
+    )
+    meta = fetch_public_github_metadata(conn.repo_url)
+    conn.status = "synced"
+    conn.branch = meta.default_branch
+    db.add(
+        SourceRecordModel(
+            organization_id=organization_id,
+            project_id=project_id,
+            source_type="code_note",
+            title=f"GitHub Repo Metadata: {meta.full_name}",
+            content=f"Public repository {meta.repo_url} (branch={meta.default_branch}): {meta.description}",
+            version="1.0",
+            origin="imported_external",
+            external_ref=conn.id,
+        )
+    )
+    return meta.model_dump()

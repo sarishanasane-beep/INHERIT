@@ -4,64 +4,48 @@
 
 > **Primary philosophy:** *Team members may change, but the project's accumulated knowledge should never be lost.*
 
-## The Problem It Solves
+## Architecture & Repository Layout
 
-Project knowledge is routinely fragmented across code repositories, chat threads, documents, task trackers, and individual team members' memories. When a team member leaves, rotates, or becomes unavailable, teams lose critical context: why technical decisions were made, which work is incomplete or blocked, what assumptions the system depends on, and what an incoming developer should do next.
+- `backend/app/` — FastAPI modular monolith (`/api/v1`), Pydantic v2 schemas, SQLAlchemy 2 ORM models, tenant-scoped repositories, security/RBAC, AI provider abstractions, Knowledge Engine, and Handover Engine
+- `backend/migrations/` — Alembic versioned schema migrations (`20261209_0001_initial_schema`, `20261209_0002_postgresql_rls`)
+- `worker/` — Tenant-aware background job runner sharing domain services
+- `frontend/` — React + TypeScript + Vite + Tailwind CSS + TanStack Query SPA
+- `scripts/` — Phase 0 deterministic validation spike (`phase0_spike.py`) and local seed script (`seed_dev_db.py`)
+- `docs/` — Master specification (`docs/product/INHERIT.docx`), architecture docs, ADRs, testing & build reports
+- `infra/` — Local development and backup/recovery documentation
 
-INHERIT builds a persistent, permission-filtered, evidence-backed knowledge layer around each project so that important claims trace back to verified sources, AI interpretations are clearly distinguished from verified facts, and handovers are versioned and human-approved.
+## Local Setup & Running Locally
 
-## Current Stage: Phase 0 — AI Feasibility Spike
+### 1. Backend (`D:\Projects\INHERIT`)
+```powershell
+py -3.12 -m venv .venv
+.\.venv\Scripts\Activate.ps1
+python -m pip install -r requirements.txt
+Copy-Item .env.example .env
+python -m alembic upgrade head
+python scripts/seed_dev_db.py
+python -m uvicorn backend.app.main:app --reload --port 8000
+```
 
-This repository is currently in **Phase 0 (AI Feasibility Spike)**, establishing repository hygiene, structured Pydantic knowledge schemas, deterministic source-span validation, and a seeded test dataset before building Phase 1 infrastructure or live provider integrations.
+### 2. Frontend (`D:\Projects\INHERIT\frontend`)
+```powershell
+npm install
+npm run dev
+```
+Visit `http://localhost:5173`. Sign in via the local Dev Auth screen (disabled automatically in `staging`/`production`).
 
-## Planned Initial Technology Stack
+### 3. Automated Verification
+```powershell
+# Backend tests (from repo root)
+.\.venv\Scripts\python.exe -m pytest -v
 
-Per the Master Specification v3.0:
-- **Frontend (planned Phase 1+):** React, TypeScript, Vite, Tailwind CSS
-- **Backend (planned Phase 1+):** Python 3.12, FastAPI, Pydantic v2, SQLAlchemy, Alembic
-- **Database & Coordination (planned Phase 1+):** PostgreSQL (with Row-Level Security), Redis, Object Storage
-- **AI Provider (target, subject to technical verification):** BharatCode API behind an `AIProvider` abstraction
-- **Phase 0 Spike Stack (active now):** Python 3.12.10, Pydantic v2, HTTPX, python-dotenv, Pytest
+# Phase 0 deterministic spike
+.\.venv\Scripts\python.exe scripts/phase0_spike.py
 
-## Development Roadmap Overview
+# Frontend tests & production build (from frontend/)
+npm test
+npm run build
+```
 
-- **Phase 0 — AI Feasibility Spike (current):** Provider interface, structured schemas, deterministic span validation, seeded dataset, and benchmark baseline.
-- **Phase 1 — Engineering Foundation:** Architecture finalization, database conventions, multi-tenant isolation & RLS, CI, staging, logging, backups.
-- **Phase 2 — Identity and Project Access:** Auth integration, organizations, projects, memberships, RBAC, audit logs.
-- **Phase 3 — Core Project Workspace:** Tasks, history, conversations, documents, activity, initial Code Map, open questions.
-- **Phase 4 — Knowledge Ingestion and Extraction:** Source registry, extraction, span validation, derived-claim lifecycle, keyword search.
-- **Phase 5 — Project AI Assistant:** Permission-filtered retrieval, citations, abstention, private assistant history, usage accounting.
-- **Phase 6 — GitHub Public Repository Integration:** SSRF-safe public repo ingestion, metadata, identity mapping.
-- **Phase 7 — Handover Engine:** Member knowledge cards, task dispositions, versioned handovers, dual/unavailable-member approvals.
-- **Phase 8 — Incoming Member Onboarding & MVP:** Scoped grants, starter plans, acknowledgements, cold-start imports, private beta readiness.
-- **Phases 9–11:** Advanced intelligence, proactive knowledge-gap prevention, and public SaaS release.
-
-## Master Specification Location
-
-The governing specification (**INHERIT Master Product, Architecture & Engineering Specification v3.0**) is stored at:
-- [docs/product/INHERIT.docx](docs/product/INHERIT.docx)
-
-## Local Setup (Phase 0)
-
-1. Ensure **Python 3.12.10** is installed.
-2. Create and activate the project-local virtual environment:
-   ```powershell
-   py -3.12 -m venv .venv
-   .\.venv\Scripts\Activate.ps1
-   ```
-3. Install the Phase 0 dependencies inside `.venv`:
-   ```powershell
-   python -m pip install -r requirements.txt
-   ```
-4. Copy `.env.example` to `.env` when configuring local credentials (never commit `.env`):
-   ```powershell
-   Copy-Item .env.example .env
-   ```
-5. Run automated tests:
-   ```powershell
-   pytest
-   ```
-6. Run the Phase 0 deterministic validation spike script:
-   ```powershell
-   python scripts/phase0_spike.py
-   ```
+## Governing Specification
+- [docs/product/INHERIT.docx](docs/product/INHERIT.docx) (Master Specification v3.0)

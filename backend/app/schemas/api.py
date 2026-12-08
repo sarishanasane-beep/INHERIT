@@ -1,0 +1,349 @@
+"""Pydantic v2 API request and response contracts for INHERIT."""
+
+from __future__ import annotations
+
+from datetime import datetime
+from typing import Literal
+
+from pydantic import BaseModel, ConfigDict, Field, field_validator
+
+from backend.app.ai.schemas import TaskDisposition, TaskStatus
+
+
+class DevLoginRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    email: str = Field(..., min_length=3, max_length=320)
+    display_name: str = Field(..., min_length=1, max_length=200)
+
+
+class DevLoginResponse(BaseModel):
+    access_token: str
+    token_type: str = "bearer"
+    user_id: str
+    email: str
+    display_name: str
+
+
+class UserOut(BaseModel):
+    id: str
+    email: str
+    display_name: str
+
+
+class OrganizationCreate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    name: str = Field(..., min_length=1, max_length=200)
+    slug: str = Field(..., min_length=2, max_length=120, pattern=r"^[a-z0-9-]+$")
+
+
+class OrganizationOut(BaseModel):
+    id: str
+    name: str
+    slug: str
+    owner_user_id: str
+    ai_daily_token_limit: int
+    role: str | None = None
+
+
+class OrganizationMemberAdd(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    email: str = Field(..., min_length=3, max_length=320)
+    display_name: str | None = Field(default=None, max_length=200)
+    role: Literal["org_owner", "org_admin", "org_member"] = "org_member"
+
+
+class OrganizationMemberOut(BaseModel):
+    id: str
+    organization_id: str
+    user_id: str
+    email: str
+    display_name: str
+    role: str
+
+
+class ProjectCreate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    name: str = Field(..., min_length=1, max_length=200)
+    slug: str = Field(..., min_length=2, max_length=120, pattern=r"^[a-z0-9-]+$")
+    description: str = Field(default="", max_length=5000)
+    goals: str = Field(default="", max_length=5000)
+    tech_stack: str = Field(default="", max_length=500)
+
+
+class ProjectOut(BaseModel):
+    id: str
+    organization_id: str
+    name: str
+    slug: str
+    description: str
+    goals: str
+    tech_stack: str
+    status: str
+    repository_url: str | None
+    role: str | None = None
+
+
+class ProjectMemberAdd(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    user_id: str = Field(..., min_length=1, max_length=36)
+    role: Literal["project_owner", "project_admin", "member", "viewer", "incoming_member"] = "member"
+
+
+class ProjectMemberOut(BaseModel):
+    id: str
+    organization_id: str
+    project_id: str
+    user_id: str
+    email: str
+    display_name: str
+    role: str
+
+
+class TaskCreate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    title: str = Field(..., min_length=1, max_length=300)
+    description: str = Field(default="", max_length=10_000)
+    status: TaskStatus = TaskStatus.TO_DO
+    priority: Literal["low", "medium", "high", "urgent"] = "medium"
+    assignee_user_id: str | None = None
+
+
+class TaskUpdate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    title: str | None = Field(default=None, min_length=1, max_length=300)
+    description: str | None = Field(default=None, max_length=10_000)
+    status: TaskStatus | None = None
+    priority: Literal["low", "medium", "high", "urgent"] | None = None
+    assignee_user_id: str | None = None
+
+
+class TaskDependencyCreate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    depends_on_task_id: str = Field(..., min_length=1, max_length=36)
+
+
+class TaskOut(BaseModel):
+    id: str
+    organization_id: str
+    project_id: str
+    title: str
+    description: str
+    status: str
+    priority: str
+    assignee_user_id: str | None
+    creator_user_id: str
+    created_at: datetime
+    updated_at: datetime
+
+
+class TaskHistoryOut(BaseModel):
+    id: str
+    task_id: str
+    actor_user_id: str
+    field_name: str
+    old_value: str | None
+    new_value: str | None
+    created_at: datetime
+
+
+class ConversationCreate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    title: str = Field(..., min_length=1, max_length=300)
+    visibility: Literal["project_shared", "private_ai"] = "project_shared"
+
+
+class MessageCreate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    content: str = Field(..., min_length=1, max_length=20_000)
+
+
+class ConversationOut(BaseModel):
+    id: str
+    organization_id: str
+    project_id: str
+    title: str
+    visibility: str
+    owner_user_id: str
+    created_at: datetime
+
+
+class MessageOut(BaseModel):
+    id: str
+    conversation_id: str
+    author_user_id: str | None
+    role: str
+    content: str
+    citations: list[dict] = Field(default_factory=list)
+    uncertainty_note: str | None = None
+    shared_to_project: bool = False
+    created_at: datetime
+
+
+class DocumentOut(BaseModel):
+    id: str
+    organization_id: str
+    project_id: str
+    title: str
+    description: str
+    document_type: str
+    current_version: int
+    mime_type: str
+    file_size: int
+    checksum: str
+    processing_status: str
+    created_at: datetime
+
+
+class DecisionCreate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    title: str = Field(..., min_length=1, max_length=300)
+    context: str = Field(..., min_length=1, max_length=10_000)
+    problem: str = Field(..., min_length=1, max_length=10_000)
+    alternatives: list[str] = Field(default_factory=list)
+    chosen_solution: str = Field(..., min_length=1, max_length=10_000)
+    rationale: str = Field(..., min_length=1, max_length=10_000)
+    consequences: str = Field(default="", max_length=10_000)
+    status: Literal["proposed", "accepted", "rejected", "superseded", "under_review"] = "proposed"
+    supporting_source_ids: list[str] = Field(default_factory=list)
+
+
+class DecisionOut(BaseModel):
+    id: str
+    organization_id: str
+    project_id: str
+    title: str
+    context: str
+    problem: str
+    alternatives: list[str]
+    chosen_solution: str
+    rationale: str
+    consequences: str
+    status: str
+    author_user_id: str
+    supporting_source_ids: list[str]
+    created_at: datetime
+
+
+class QuestionCreate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    question: str = Field(..., min_length=1, max_length=500)
+    description: str = Field(default="", max_length=5000)
+    priority: Literal["low", "medium", "high"] = "medium"
+    assigned_user_id: str | None = None
+    supporting_source_ids: list[str] = Field(default_factory=list)
+
+
+class QuestionUpdate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    status: Literal["open", "in_progress", "resolved", "closed"] | None = None
+    resolution_summary: str | None = Field(default=None, max_length=5000)
+    assigned_user_id: str | None = None
+
+
+class QuestionOut(BaseModel):
+    id: str
+    organization_id: str
+    project_id: str
+    question: str
+    description: str
+    status: str
+    priority: str
+    assigned_user_id: str | None
+    resolution_summary: str | None
+    supporting_source_ids: list[str]
+    created_at: datetime
+
+
+class KnowledgeExtractRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    source_id: str = Field(..., min_length=1, max_length=36)
+
+
+class KnowledgeCorrectionCreate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    reason: str = Field(..., min_length=1, max_length=2000)
+    suggested_correction: str = Field(..., min_length=1, max_length=4000)
+
+
+class KnowledgeCorrectionResolve(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    action: Literal["accept", "reject", "mark_unresolved"]
+    resolution_notes: str = Field(default="", max_length=2000)
+
+
+class AssistantAskRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    question: str = Field(..., min_length=1, max_length=4000)
+    conversation_id: str | None = None
+
+
+class CodeComponentCreate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    name: str = Field(..., min_length=1, max_length=200)
+    component_type: Literal["service", "module", "api_route", "model", "worker", "ui", "external"]
+    repo_path: str = Field(default="", max_length=400)
+    description: str = Field(default="", max_length=5000)
+    owner_user_id: str | None = None
+
+
+class CodeRelationshipCreate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    source_component_id: str = Field(..., min_length=1, max_length=36)
+    target_component_id: str = Field(..., min_length=1, max_length=36)
+    relationship_type: Literal["calls", "depends_on", "reads", "writes", "publishes"]
+    evidence_source_id: str | None = None
+
+
+class HandoverCreate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    departing_user_id: str = Field(..., min_length=1, max_length=36)
+    title: str = Field(..., min_length=1, max_length=300)
+
+
+class HandoverDispositionInput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    task_id: str = Field(..., min_length=1, max_length=36)
+    disposition: TaskDisposition
+    rationale: str = Field(default="", max_length=2000)
+
+
+class HandoverVersionCreate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    change_summary: str = Field(..., min_length=1, max_length=2000)
+    notes: str = Field(default="", max_length=10_000)
+    dispositions: list[HandoverDispositionInput] = Field(default_factory=list)
+
+
+class HandoverApprovalCreate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    handover_version_id: str = Field(..., min_length=1, max_length=36)
+    approval_type: Literal[
+        "departing_member",
+        "project_owner",
+        "approved_without_departing_member",
+    ]
+    reason: str = Field(default="", max_length=2000)
+
+    @field_validator("reason")
+    @classmethod
+    def _clean_reason(cls, value: str) -> str:
+        return value.strip()
+
+
+class HandoverGrantCreate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    handover_version_id: str = Field(..., min_length=1, max_length=36)
+    grantee_user_id: str = Field(..., min_length=1, max_length=36)
+    expires_in_days: int = Field(default=14, ge=1, le=90)
+
+
+class HandoverAcknowledgeCreate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    handover_version_id: str = Field(..., min_length=1, max_length=36)
+    notes: str = Field(default="", max_length=2000)
+
+
+class PublicGitHubConnectRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    repo_url: str = Field(..., min_length=1, max_length=500)
+    branch: str = Field(default="main", min_length=1, max_length=128)

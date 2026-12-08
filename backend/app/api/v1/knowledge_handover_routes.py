@@ -1,0 +1,771 @@
+"""Knowledge Engine, AI Assistant, Member Knowledge Cards, and Handover Engine routes."""
+
+from __future__ import annotations
+
+import json
+
+from fastapi import APIRouter, Depends, Query
+from sqlalchemy import select
+from sqlalchemy.orm import Session
+
+from backend.app.ai.providers.factory import build_ai_provider
+from backend.app.ai.retrieval.keyword_search import search_project_knowledge
+from backend.app.api.deps import activate_tenant_context, get_current_user, get_db
+from backend.app.core.errors import ForbiddenError, NotFoundError
+from backend.app.db.base import utc_now
+from backend.app.models.collaboration import Conversation, Message
+from backend.app.models.handover import (
+    Handover,
+    HandoverAccessGrant,
+    HandoverAcknowledgement,
+    HandoverApproval,
+    HandoverItem,
+    HandoverVersion,
+)
+from backend.app.models.knowledge import CorrectionRequest, KnowledgeFact, SourceRecordModel
+from backend.app.models.tenancy import ProjectMember, User
+from backend.app.repositories.tenant import get_scoped_or_404
+from backend.app.schemas.api import (
+    AssistantAskRequest,
+    HandoverAcknowledgeCreate,
+    HandoverApprovalCreate,
+    HandoverCreate,
+    HandoverGrantCreate,
+    HandoverVersionCreate,
+    KnowledgeCorrectionCreate,
+    KnowledgeCorrectionResolve,
+    KnowledgeExtractRequest,
+)
+from backend.app.security.rbac import (
+    PROJECT_ADMIN_ROLES,
+    PROJECT_STANDARD_ROLES,
+    PROJECT_WRITE_ROLES,
+    has_active_handover_grant,
+    require_org_member,
+    require_project_in_org,
+    require_project_member,
+)
+from backend.app.services.audit import record_audit_log
+from backend.app.services.handover_service import (
+    acknowledge_handover_version,
+    approve_handover_version,
+    build_or_refresh_member_card,
+    create_handover_with_initial_version,
+    create_new_handover_version,
+    publish_and_grant_handover,
+)
+from backend.app.services.knowledge_service import (
+    ask_project_assistant,
+    extract_claims_from_source,
+    request_fact_correction,
+    resolve_fact_correction,
+)
+
+router = APIRouter(prefix="/organizations/{organization_id}/projects/{project_id}")
+
+
+@router.get("/knowledge/sources")
+def list_sources(
+    organization_id: str,
+    project_id: str,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> list[dict]:
+    require_project_member(
+        db, organization_id, project_id, current_user, allowed_roles=PROJECT_STANDARD_ROLES
+    )
+    activate_tenant_context(db, organization_id)
+    rows = db.scalars(
+        select(SourceRecordModel)
+        .where(
+            SourceRecordModel.organization_id == organization_id,
+            SourceRecordModel.project_id == project_id,
+        )
+        .order_by(SourceRecordModel.created_at.desc())
+    ).all()
+    return [
+        {
+            "id": s.id,
+            "source_type": s.source_type,
+            "title": s.title,
+            "version": s.version,
+            "origin": s.origin,
+            "processing_status": s.processing_status,
+            "content": s.content,
+            "created_at": s.created_at,
+        }
+        for s in rows
+    ]
+
+
+@router.get("/knowledge/facts")
+def list_knowledge_facts(
+    organization_id: str,
+    project_id: str,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> list[dict]:
+    require_project_member(
+        db, organization_id, project_id, current_user, allowed_roles=PROJECT_STANDARD_ROLES
+    )
+    activate_tenant_context(db, organization_id)
+    facts = db.scalars(
+        select(KnowledgeFact)
+        .where(
+            KnowledgeFact.organization_id == organization_id,
+            KnowledgeFact.project_id == project_id,
+        )
+        .order_by(KnowledgeFact.created_at.desc())
+    ).all()
+    return [
+        {
+            "id": f.id,
+            "record_kind": f.record_kind,
+            "claim_type": f.claim_type,
+            "claim_text": f.claim_text,
+            "origin": f.origin,
+            "validation_status": f.validation_status,
+            "review_status": f.review_status,
+            "source_ids": json.loads(f.source_ids_json or "[]"),
+            "supporting_text": f.supporting_text,
+            "semantic_support_assessed": f.semantic_support_assessed,
+            "superseded_by_id": f.superseded_by_id,
+            "created_at": f.created_at,
+        }
+        for f in facts
+    ]
+
+
+@router.post("/knowledge/extract", status_code=201)
+async def run_knowledge_extraction(
+    organization_id: str,
+    project_id: str,
+    payload: KnowledgeExtractRequest,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> list[dict]:
+    require_project_member(
+        db, organization_id, project_id, current_user, allowed_roles=PROJECT_WRITE_ROLES
+    )
+    activate_tenant_context(db, organization_id)
+
+    provider = build_ai_provider()
+    facts = await extract_claims_from_source(
+        db=db,
+        provider=provider,
+        organization_id=organization_id,
+        project_id=project_id,
+        source_id=payload.source_id,
+        actor_user_id=current_user.id,
+    )
+    return [
+        {
+            "id": f.id,
+            "claim_text": f.claim_text,
+            "origin": f.origin,
+            "validation_status": f.validation_status,
+            "source_ids": json.loads(f.source_ids_json or "[]"),
+            "supporting_text": f.supporting_text,
+        }
+        for f in facts
+    ]
+
+
+@router.get("/knowledge/search")
+def search_knowledge(
+    organization_id: str,
+    project_id: str,
+    q: str = Query(..., min_length=1, max_length=200),
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> list[dict]:
+    require_project_member(
+        db, organization_id, project_id, current_user, allowed_roles=PROJECT_STANDARD_ROLES
+    )
+    activate_tenant_context(db, organization_id)
+    hits = search_project_knowledge(
+        db=db,
+        organization_id=organization_id,
+        project_id=project_id,
+        query=q,
+        current_user_id=current_user.id,
+    )
+    return [h.model_dump() for h in hits]
+
+
+@router.post("/knowledge/facts/{fact_id}/corrections", status_code=201)
+def create_correction_request(
+    organization_id: str,
+    project_id: str,
+    fact_id: str,
+    payload: KnowledgeCorrectionCreate,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> dict:
+    require_project_member(
+        db, organization_id, project_id, current_user, allowed_roles=PROJECT_WRITE_ROLES
+    )
+    activate_tenant_context(db, organization_id)
+    corr = request_fact_correction(
+        db=db,
+        organization_id=organization_id,
+        project_id=project_id,
+        fact_id=fact_id,
+        actor_user_id=current_user.id,
+        reason=payload.reason,
+        suggested_correction=payload.suggested_correction,
+    )
+    return {
+        "id": corr.id,
+        "fact_id": corr.fact_id,
+        "status": corr.status,
+        "original_claim_snapshot": corr.original_claim_snapshot,
+        "suggested_correction": corr.suggested_correction,
+    }
+
+
+@router.post("/knowledge/corrections/{correction_id}/resolve")
+def resolve_correction(
+    organization_id: str,
+    project_id: str,
+    correction_id: str,
+    payload: KnowledgeCorrectionResolve,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> dict:
+    require_project_member(
+        db, organization_id, project_id, current_user, allowed_roles=PROJECT_ADMIN_ROLES
+    )
+    activate_tenant_context(db, organization_id)
+    corr = resolve_fact_correction(
+        db=db,
+        organization_id=organization_id,
+        project_id=project_id,
+        correction_id=correction_id,
+        reviewer_user_id=current_user.id,
+        action=payload.action,
+        resolution_notes=payload.resolution_notes,
+    )
+    return {"id": corr.id, "status": corr.status, "resolution_notes": corr.resolution_notes}
+
+
+@router.get("/knowledge/corrections")
+def list_corrections(
+    organization_id: str,
+    project_id: str,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> list[dict]:
+    require_project_member(
+        db, organization_id, project_id, current_user, allowed_roles=PROJECT_STANDARD_ROLES
+    )
+    activate_tenant_context(db, organization_id)
+    rows = db.scalars(
+        select(CorrectionRequest)
+        .where(
+            CorrectionRequest.organization_id == organization_id,
+            CorrectionRequest.project_id == project_id,
+        )
+        .order_by(CorrectionRequest.created_at.desc())
+    ).all()
+    return [
+        {
+            "id": r.id,
+            "fact_id": r.fact_id,
+            "status": r.status,
+            "reason": r.reason,
+            "original_claim_snapshot": r.original_claim_snapshot,
+            "suggested_correction": r.suggested_correction,
+            "created_at": r.created_at,
+        }
+        for r in rows
+    ]
+
+
+@router.post("/assistant/ask", status_code=201)
+async def ask_assistant(
+    organization_id: str,
+    project_id: str,
+    payload: AssistantAskRequest,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> dict:
+    require_project_member(
+        db, organization_id, project_id, current_user, allowed_roles=PROJECT_WRITE_ROLES
+    )
+    activate_tenant_context(db, organization_id)
+
+    provider = build_ai_provider()
+    convo, msg, hits = await ask_project_assistant(
+        db=db,
+        provider=provider,
+        organization_id=organization_id,
+        project_id=project_id,
+        user_id=current_user.id,
+        question=payload.question,
+        conversation_id=payload.conversation_id,
+    )
+    return {
+        "conversation_id": convo.id,
+        "visibility": convo.visibility,
+        "message_id": msg.id,
+        "answer": msg.content,
+        "uncertainty_note": msg.uncertainty_note,
+        "citations": json.loads(msg.citations_json or "[]"),
+        "evidence_count": len(hits),
+    }
+
+
+@router.post("/assistant/messages/{message_id}/share")
+def share_assistant_message_to_project(
+    organization_id: str,
+    project_id: str,
+    message_id: str,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> dict:
+    require_project_member(
+        db, organization_id, project_id, current_user, allowed_roles=PROJECT_WRITE_ROLES
+    )
+    activate_tenant_context(db, organization_id)
+
+    msg = get_scoped_or_404(db, Message, message_id, organization_id, project_id, "Message not found.")
+    convo = get_scoped_or_404(
+        db, Conversation, msg.conversation_id, organization_id, project_id, "Conversation not found."
+    )
+    if convo.owner_user_id != current_user.id:
+        raise ForbiddenError("Only the conversation owner may share a private AI message.")
+
+    msg.shared_to_project = True
+    src = SourceRecordModel(
+        organization_id=organization_id,
+        project_id=project_id,
+        source_type="discussion",
+        title=f"Shared Assistant Insight ({convo.title[:60]})",
+        content=msg.content,
+        version="1.0",
+        origin="ai_generated_interpretation",
+        external_ref=msg.id,
+    )
+    db.add(src)
+    db.flush()
+    return {"shared": True, "source_id": src.id}
+
+
+@router.get("/member-cards/{target_user_id}")
+def get_member_knowledge_card(
+    organization_id: str,
+    project_id: str,
+    target_user_id: str,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> dict:
+    require_project_member(
+        db, organization_id, project_id, current_user, allowed_roles=PROJECT_STANDARD_ROLES
+    )
+    activate_tenant_context(db, organization_id)
+
+    target_member = db.scalar(
+        select(ProjectMember).where(
+            ProjectMember.organization_id == organization_id,
+            ProjectMember.project_id == project_id,
+            ProjectMember.user_id == target_user_id,
+        )
+    )
+    if target_member is None:
+        raise NotFoundError("Member not found in project.")
+
+    card = build_or_refresh_member_card(db, organization_id, project_id, target_user_id)
+    return {
+        "id": card.id,
+        "user_id": card.user_id,
+        "responsibilities": json.loads(card.responsibilities_json or "[]"),
+        "owned_components": json.loads(card.owned_components_json or "[]"),
+        "open_work": json.loads(card.open_work_json or "[]"),
+        "supporting_source_ids": json.loads(card.supporting_source_ids_json or "[]"),
+        "dispute_notes": card.dispute_notes,
+        "note": "Evidence-backed responsibility summary; not a performance evaluation.",
+    }
+
+
+@router.post("/handovers", status_code=201)
+def create_handover(
+    organization_id: str,
+    project_id: str,
+    payload: HandoverCreate,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> dict:
+    require_project_member(
+        db, organization_id, project_id, current_user, allowed_roles=PROJECT_WRITE_ROLES
+    )
+    activate_tenant_context(db, organization_id)
+
+    handover, version = create_handover_with_initial_version(
+        db=db,
+        organization_id=organization_id,
+        project_id=project_id,
+        departing_user_id=payload.departing_user_id,
+        created_by_user_id=current_user.id,
+        title=payload.title.strip(),
+    )
+    return {
+        "id": handover.id,
+        "title": handover.title,
+        "departing_user_id": handover.departing_user_id,
+        "status": handover.status,
+        "current_version_number": handover.current_version_number,
+        "initial_version_id": version.id,
+    }
+
+
+@router.get("/handovers")
+def list_handovers(
+    organization_id: str,
+    project_id: str,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> list[dict]:
+    member = require_project_member(db, organization_id, project_id, current_user)
+    activate_tenant_context(db, organization_id)
+
+    handovers = db.scalars(
+        select(Handover)
+        .where(Handover.organization_id == organization_id, Handover.project_id == project_id)
+        .order_by(Handover.created_at.desc())
+    ).all()
+
+    if member.role == "incoming_member":
+        grants = db.scalars(
+            select(HandoverAccessGrant).where(
+                HandoverAccessGrant.organization_id == organization_id,
+                HandoverAccessGrant.project_id == project_id,
+                HandoverAccessGrant.grantee_user_id == current_user.id,
+                HandoverAccessGrant.revoked_at.is_(None),
+            )
+        ).all()
+        allowed_ids = {g.handover_id for g in grants}
+        handovers = [h for h in handovers if h.id in allowed_ids and h.status == "published"]
+
+    return [
+        {
+            "id": h.id,
+            "title": h.title,
+            "departing_user_id": h.departing_user_id,
+            "status": h.status,
+            "current_version_number": h.current_version_number,
+            "created_at": h.created_at,
+        }
+        for h in handovers
+    ]
+
+
+@router.get("/handovers/{handover_id}/versions")
+def get_handover_versions(
+    organization_id: str,
+    project_id: str,
+    handover_id: str,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> list[dict]:
+    require_project_member(
+        db, organization_id, project_id, current_user, allowed_roles=PROJECT_STANDARD_ROLES
+    )
+    activate_tenant_context(db, organization_id)
+    get_scoped_or_404(db, Handover, handover_id, organization_id, project_id, "Handover not found.")
+
+    versions = db.scalars(
+        select(HandoverVersion)
+        .where(
+            HandoverVersion.organization_id == organization_id,
+            HandoverVersion.project_id == project_id,
+            HandoverVersion.handover_id == handover_id,
+        )
+        .order_by(HandoverVersion.version_number.desc())
+    ).all()
+
+    results = []
+    for v in versions:
+        items = db.scalars(
+            select(HandoverItem).where(HandoverItem.handover_version_id == v.id)
+        ).all()
+        approvals = db.scalars(
+            select(HandoverApproval).where(HandoverApproval.handover_version_id == v.id)
+        ).all()
+        results.append(
+            {
+                "id": v.id,
+                "version_number": v.version_number,
+                "status": v.status,
+                "is_immutable": v.is_immutable,
+                "change_summary": v.change_summary,
+                "content": json.loads(v.content_json),
+                "sources": json.loads(v.sources_json or "[]"),
+                "items": [
+                    {
+                        "id": it.id,
+                        "task_id": it.task_id,
+                        "task_status_snapshot": it.task_status_snapshot,
+                        "disposition": it.disposition,
+                        "rationale": it.rationale,
+                    }
+                    for it in items
+                ],
+                "approvals": [
+                    {
+                        "id": ap.id,
+                        "approval_type": ap.approval_type,
+                        "approver_user_id": ap.approver_user_id,
+                        "reason": ap.reason,
+                        "created_at": ap.created_at,
+                    }
+                    for ap in approvals
+                ],
+            }
+        )
+    return results
+
+
+@router.post("/handovers/{handover_id}/versions", status_code=201)
+def create_handover_version(
+    organization_id: str,
+    project_id: str,
+    handover_id: str,
+    payload: HandoverVersionCreate,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> dict:
+    require_project_member(
+        db, organization_id, project_id, current_user, allowed_roles=PROJECT_WRITE_ROLES
+    )
+    activate_tenant_context(db, organization_id)
+
+    version = create_new_handover_version(
+        db=db,
+        organization_id=organization_id,
+        project_id=project_id,
+        handover_id=handover_id,
+        actor_user_id=current_user.id,
+        change_summary=payload.change_summary,
+        notes=payload.notes,
+        dispositions=payload.dispositions,
+    )
+    return {
+        "id": version.id,
+        "version_number": version.version_number,
+        "status": version.status,
+        "is_immutable": version.is_immutable,
+    }
+
+
+@router.post("/handovers/{handover_id}/approve", status_code=201)
+def approve_handover(
+    organization_id: str,
+    project_id: str,
+    handover_id: str,
+    payload: HandoverApprovalCreate,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> dict:
+    member = require_project_member(
+        db, organization_id, project_id, current_user, allowed_roles=PROJECT_WRITE_ROLES
+    )
+    activate_tenant_context(db, organization_id)
+
+    approval = approve_handover_version(
+        db=db,
+        organization_id=organization_id,
+        project_id=project_id,
+        handover_id=handover_id,
+        handover_version_id=payload.handover_version_id,
+        approver=member,
+        approval_type=payload.approval_type,
+        reason=payload.reason,
+    )
+    return {
+        "id": approval.id,
+        "handover_version_id": approval.handover_version_id,
+        "approval_type": approval.approval_type,
+        "reason": approval.reason,
+    }
+
+
+@router.post("/handovers/{handover_id}/publish-grant", status_code=201)
+def publish_handover_and_grant_access(
+    organization_id: str,
+    project_id: str,
+    handover_id: str,
+    payload: HandoverGrantCreate,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> dict:
+    require_project_member(
+        db, organization_id, project_id, current_user, allowed_roles=PROJECT_ADMIN_ROLES
+    )
+    activate_tenant_context(db, organization_id)
+
+    grant = publish_and_grant_handover(
+        db=db,
+        organization_id=organization_id,
+        project_id=project_id,
+        handover_id=handover_id,
+        handover_version_id=payload.handover_version_id,
+        granter_user_id=current_user.id,
+        grantee_user_id=payload.grantee_user_id,
+        expires_in_days=payload.expires_in_days,
+    )
+    return {
+        "grant_id": grant.id,
+        "handover_version_id": grant.handover_version_id,
+        "grantee_user_id": grant.grantee_user_id,
+        "expires_at": grant.expires_at,
+    }
+
+
+@router.post("/handovers/{handover_id}/grants/{grant_id}/revoke")
+def revoke_handover_grant(
+    organization_id: str,
+    project_id: str,
+    handover_id: str,
+    grant_id: str,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> dict:
+    require_project_member(
+        db, organization_id, project_id, current_user, allowed_roles=PROJECT_ADMIN_ROLES
+    )
+    activate_tenant_context(db, organization_id)
+
+    grant = get_scoped_or_404(
+        db, HandoverAccessGrant, grant_id, organization_id, project_id, "Access grant not found."
+    )
+    grant.revoked_at = utc_now()
+    record_audit_log(
+        db,
+        organization_id,
+        current_user.id,
+        "handover.access_revoked",
+        "handover_access_grant",
+        grant.id,
+        project_id=project_id,
+    )
+    return {"revoked": True, "grant_id": grant.id}
+
+
+@router.get("/handovers/{handover_id}/onboarding")
+def get_incoming_onboarding_view(
+    organization_id: str,
+    project_id: str,
+    handover_id: str,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> dict:
+    """Scoped onboarding view strictly enforcing approved/published handover access."""
+    require_org_member(db, organization_id, current_user)
+    require_project_in_org(db, organization_id, project_id)
+    activate_tenant_context(db, organization_id)
+
+    handover = get_scoped_or_404(
+        db, Handover, handover_id, organization_id, project_id, "Handover not found."
+    )
+    published_version = db.scalar(
+        select(HandoverVersion)
+        .where(
+            HandoverVersion.organization_id == organization_id,
+            HandoverVersion.project_id == project_id,
+            HandoverVersion.handover_id == handover.id,
+            HandoverVersion.status == "published",
+        )
+        .order_by(HandoverVersion.version_number.desc())
+    )
+    if published_version is None:
+        raise ForbiddenError("No published handover version is available for onboarding.")
+
+    member = db.scalar(
+        select(ProjectMember).where(
+            ProjectMember.organization_id == organization_id,
+            ProjectMember.project_id == project_id,
+            ProjectMember.user_id == current_user.id,
+        )
+    )
+    grant = has_active_handover_grant(
+        db, organization_id, project_id, handover.id, published_version.id, current_user.id
+    )
+    if grant is None and (member is None or member.role not in PROJECT_STANDARD_ROLES):
+        raise ForbiddenError(
+            "Valid, unrevoked handover access grant is required for onboarding."
+        )
+
+    items = db.scalars(
+        select(HandoverItem).where(HandoverItem.handover_version_id == published_version.id)
+    ).all()
+    acks = db.scalars(
+        select(HandoverAcknowledgement).where(
+            HandoverAcknowledgement.handover_version_id == published_version.id,
+            HandoverAcknowledgement.user_id == current_user.id,
+        )
+    ).all()
+    return {
+        "handover_id": handover.id,
+        "title": handover.title,
+        "version_id": published_version.id,
+        "version_number": published_version.version_number,
+        "content": json.loads(published_version.content_json),
+        "task_dispositions": [
+            {
+                "task_id": it.task_id,
+                "task_status_snapshot": it.task_status_snapshot,
+                "disposition": it.disposition,
+                "rationale": it.rationale,
+            }
+            for it in items
+        ],
+        "starter_plan": [
+            {"day": "Day 1", "focus": "Read project context, architecture decisions, and open questions."},
+            {"day": "Day 2", "focus": "Review task dispositions, blockers, and owned Code Map components."},
+            {"day": "Day 3+", "focus": "Clarify missing knowledge items and acknowledge responsibility transfer."},
+        ],
+        "acknowledged": len(acks) > 0,
+    }
+
+
+@router.post("/handovers/{handover_id}/acknowledge", status_code=201)
+def acknowledge_handover(
+    organization_id: str,
+    project_id: str,
+    handover_id: str,
+    payload: HandoverAcknowledgeCreate,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> dict:
+    member = require_project_member(db, organization_id, project_id, current_user)
+    activate_tenant_context(db, organization_id)
+
+    version = get_scoped_or_404(
+        db,
+        HandoverVersion,
+        payload.handover_version_id,
+        organization_id,
+        project_id,
+        "Handover version not found.",
+    )
+    if version.status != "published":
+        raise ForbiddenError("Only a published handover version can be acknowledged.")
+
+    if member.role == "incoming_member":
+        grant = has_active_handover_grant(
+            db, organization_id, project_id, handover_id, version.id, current_user.id
+        )
+        if grant is None:
+            raise ForbiddenError("Active handover access grant required to acknowledge.")
+
+    ack = acknowledge_handover_version(
+        db,
+        organization_id,
+        project_id,
+        handover_id,
+        version.id,
+        current_user.id,
+        payload.notes,
+    )
+    return {"id": ack.id, "acknowledged": True, "handover_version_id": version.id}

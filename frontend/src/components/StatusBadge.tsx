@@ -1,0 +1,40 @@
+interface StatusBadgeProps {
+  value: string;
+  kind?: "validation" | "origin" | "task" | "disposition";
+}
+
+const STYLE_MAP: Record<string, string> = {
+  verified_against_source: "bg-emerald-50 text-emerald-800 border-emerald-200",
+  approved: "bg-emerald-50 text-emerald-800 border-emerald-200",
+  published: "bg-emerald-50 text-emerald-800 border-emerald-200",
+  resolved: "bg-emerald-50 text-emerald-800 border-emerald-200",
+  completed: "bg-emerald-50 text-emerald-800 border-emerald-200",
+  unresolved: "bg-amber-50 text-amber-800 border-amber-200",
+  open: "bg-amber-50 text-amber-800 border-amber-200",
+  draft: "bg-slate-100 text-slate-700 border-slate-200",
+  in_progress: "bg-sky-50 text-sky-800 border-sky-200",
+  continue_as_is: "bg-sky-50 text-sky-800 border-sky-200",
+  needs_rework: "bg-amber-50 text-amber-800 border-amber-200",
+  blocked: "bg-rose-50 text-rose-800 border-rose-200",
+  contradicted: "bg-rose-50 text-rose-800 border-rose-200",
+  rejected: "bg-rose-50 text-rose-800 border-rose-200",
+  drop: "bg-rose-50 text-rose-800 border-rose-200",
+  superseded: "bg-slate-100 text-slate-500 border-slate-200 line-through",
+  ai_generated_interpretation: "bg-indigo-50 text-indigo-800 border-indigo-200",
+  observed_in_record: "bg-slate-100 text-slate-700 border-slate-200",
+  approved_without_departing_member: "bg-amber-50 text-amber-900 border-amber-300",
+};
+
+export function StatusBadge({ value, kind }: StatusBadgeProps) {
+  const classes =
+    STYLE_MAP[value] ?? "bg-slate-100 text-slate-700 border-slate-200";
+  const prefix = kind === "origin" ? "origin: " : kind === "disposition" ? "disposition: " : "";
+  return (
+    <span
+      className={`inline-flex items-center rounded border px-2 py-0.5 text-xs font-medium ${classes}`}
+    >
+      {prefix}
+      {value.replaceAll("_", " ")}
+    </span>
+  );
+}

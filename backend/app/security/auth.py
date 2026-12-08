@@ -1,0 +1,127 @@
+"""Managed authentication adapter boundary for INHERIT.
+
+Production deployments verify JWTs via a managed OIDC/JWKS provider.
+Local development/testing supports an explicit HS256 dev-only JWT adapter
+strictly disabled in staging and production environments.
+"""
+
+from __future__ import annotations
+
+from abc import ABC, abstractmethod
+from datetime import datetime, timedelta, timezone
+
+import jwt
+from pydantic import BaseModel, ConfigDict
+
+from backend.app.core.config import Settings, get_settings
+from backend.app.core.errors import AppError
+
+_DEV_FALLBACK_EPHEMERAL_SECRET = "inherit-local-dev-only-non-production-secret-key-32bytes"
+
+
+class AuthUser(BaseModel):
+    """Normalized authenticated identity returned by an AuthProvider."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    subject: str
+    email: str
+    display_name: str
+
+
+class AuthError(AppError):
+    """Raised when authentication credentials are missing, expired, or invalid."""
+
+    def __init__(self, message: str = "Authentication required.") -> None:
+        super().__init__("unauthorized", message, status_code=401)
+
+
+class AuthProvider(ABC):
+    """Abstract authentication boundary."""
+
+    @abstractmethod
+    def verify_token(self, token: str) -> AuthUser:
+        """Verify a bearer token and return the normalized AuthUser."""
+
+
+class DevJwtAuthProvider(AuthProvider):
+    """Development/test-only HS256 JWT verifier (disabled in staging/production)."""
+
+    def __init__(self, settings: Settings) -> None:
+        if settings.inherit_env not in {"development", "test"}:
+            raise RuntimeError(
+                "DevJwtAuthProvider is strictly forbidden in staging and production."
+            )
+        self._secret = settings.auth_jwt_secret or _DEV_FALLBACK_EPHEMERAL_SECRET
+
+    def issue_dev_token(
+        self,
+        subject: str,
+        email: str,
+        display_name: str,
+        expires_minutes: int = 120,
+    ) -> str:
+        """Issue a short-lived local dev JWT token."""
+        now = datetime.now(timezone.utc)
+        payload = {
+            "sub": subject,
+            "email": email,
+            "name": display_name,
+            "iat": int(now.timestamp()),
+            "exp": int((now + timedelta(minutes=expires_minutes)).timestamp()),
+        }
+        return jwt.encode(payload, self._secret, algorithm="HS256")
+
+    def verify_token(self, token: str) -> AuthUser:
+        try:
+            payload = jwt.decode(token, self._secret, algorithms=["HS256"])
+        except jwt.PyJWTError as exc:
+            raise AuthError("Invalid or expired authentication token.") from exc
+
+        subject = str(payload.get("sub", "")).strip()
+        email = str(payload.get("email", "")).strip()
+        display_name = str(payload.get("name", "")).strip() or email
+        if not subject or not email:
+            raise AuthError("Token missing required identity claims.")
+        return AuthUser(subject=subject, email=email, display_name=display_name)
+
+
+class OIDCJwksAuthProvider(AuthProvider):
+    """Managed OIDC/JWKS JWT verifier for staging and production providers."""
+
+    def __init__(self, settings: Settings) -> None:
+        if not settings.auth_jwks_url:
+            raise RuntimeError("AUTH_JWKS_URL must be configured for oidc_jwks mode.")
+        self._jwk_client = jwt.PyJWKClient(settings.auth_jwks_url)
+        self._issuer = settings.auth_issuer or None
+        self._audience = settings.auth_audience or None
+
+    def verify_token(self, token: str) -> AuthUser:
+        try:
+            signing_key = self._jwk_client.get_signing_key_from_jwt(token)
+            options = {"verify_aud": bool(self._audience)}
+            payload = jwt.decode(
+                token,
+                signing_key.key,
+                algorithms=["RS256", "ES256"],
+                audience=self._audience,
+                issuer=self._issuer,
+                options=options,
+            )
+        except jwt.PyJWTError as exc:
+            raise AuthError("Invalid or expired managed authentication token.") from exc
+
+        subject = str(payload.get("sub", "")).strip()
+        email = str(payload.get("email", "")).strip()
+        display_name = str(payload.get("name", "")).strip() or email or subject
+        if not subject or not email:
+            raise AuthError("Managed token missing required subject or email claims.")
+        return AuthUser(subject=subject, email=email, display_name=display_name)
+
+
+def build_auth_provider(settings: Settings | None = None) -> AuthProvider:
+    """Construct the configured AuthProvider adapter."""
+    cfg = settings or get_settings()
+    if cfg.auth_provider_mode == "oidc_jwks":
+        return OIDCJwksAuthProvider(cfg)
+    return DevJwtAuthProvider(cfg)

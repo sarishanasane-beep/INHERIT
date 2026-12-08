@@ -1,0 +1,261 @@
+"""Permission-filtered keyword retrieval across permitted project knowledge."""
+
+from __future__ import annotations
+
+import re
+
+from pydantic import BaseModel, ConfigDict
+from sqlalchemy import select
+from sqlalchemy.orm import Session
+
+from backend.app.models.collaboration import Conversation, Message, Task
+from backend.app.models.knowledge import (
+    CodeComponent,
+    KnowledgeFact,
+    OpenQuestion,
+    SourceRecordModel,
+    TechnicalDecision,
+)
+
+_TOKEN_RE = re.compile(r"[a-z0-9_]{2,}")
+_STOPWORDS = {
+    "what",
+    "is",
+    "the",
+    "are",
+    "how",
+    "why",
+    "who",
+    "when",
+    "where",
+    "which",
+    "does",
+    "do",
+    "did",
+    "can",
+    "could",
+    "would",
+    "should",
+    "this",
+    "that",
+    "with",
+    "from",
+    "into",
+    "for",
+    "and",
+    "or",
+    "not",
+    "in",
+    "on",
+    "at",
+    "to",
+    "of",
+    "by",
+    "as",
+    "an",
+    "it",
+    "be",
+    "has",
+    "have",
+    "was",
+    "were",
+}
+
+
+class RetrievalHit(BaseModel):
+    """Single permission-checked search hit with explicit source provenance."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    record_type: str
+    record_id: str
+    title: str
+    snippet: str
+    score: int
+    origin: str | None = None
+    validation_status: str | None = None
+
+
+def _tokenize(text: str) -> list[str]:
+    return [tok for tok in _TOKEN_RE.findall(text.lower()) if tok not in _STOPWORDS]
+
+
+def _score_text(query_tokens: list[str], text: str) -> int:
+    if not query_tokens:
+        return 0
+    doc_tokens = set(_TOKEN_RE.findall(text.lower()))
+    return sum(1 for tok in query_tokens if tok in doc_tokens)
+
+
+def search_project_knowledge(
+    db: Session,
+    organization_id: str,
+    project_id: str,
+    query: str,
+    current_user_id: str,
+    limit: int = 12,
+    include_private_user_ai: bool = False,
+) -> list[RetrievalHit]:
+    """Search permitted project records without leaking private or cross-tenant data."""
+    tokens = _tokenize(query)
+    hits: list[RetrievalHit] = []
+
+    sources = db.scalars(
+        select(SourceRecordModel).where(
+            SourceRecordModel.organization_id == organization_id,
+            SourceRecordModel.project_id == project_id,
+        )
+    ).all()
+    for src in sources:
+        score = _score_text(tokens, f"{src.title} {src.content}")
+        if score > 0:
+            hits.append(
+                RetrievalHit(
+                    record_type="source",
+                    record_id=src.id,
+                    title=src.title,
+                    snippet=src.content[:320],
+                    score=score,
+                    origin=src.origin,
+                )
+            )
+
+    facts = db.scalars(
+        select(KnowledgeFact).where(
+            KnowledgeFact.organization_id == organization_id,
+            KnowledgeFact.project_id == project_id,
+            KnowledgeFact.validation_status != "rejected",
+        )
+    ).all()
+    for fact in facts:
+        score = _score_text(tokens, f"{fact.claim_text} {fact.supporting_text}")
+        if score > 0:
+            hits.append(
+                RetrievalHit(
+                    record_type="knowledge_fact",
+                    record_id=fact.id,
+                    title=fact.claim_type,
+                    snippet=fact.claim_text[:320],
+                    score=score + 1,
+                    origin=fact.origin,
+                    validation_status=fact.validation_status,
+                )
+            )
+
+    decisions = db.scalars(
+        select(TechnicalDecision).where(
+            TechnicalDecision.organization_id == organization_id,
+            TechnicalDecision.project_id == project_id,
+        )
+    ).all()
+    for dec in decisions:
+        score = _score_text(tokens, f"{dec.title} {dec.problem} {dec.chosen_solution} {dec.rationale}")
+        if score > 0:
+            hits.append(
+                RetrievalHit(
+                    record_type="decision",
+                    record_id=dec.id,
+                    title=dec.title,
+                    snippet=f"{dec.chosen_solution} — {dec.rationale}"[:320],
+                    score=score,
+                    origin="stated_by_member",
+                )
+            )
+
+    tasks = db.scalars(
+        select(Task).where(
+            Task.organization_id == organization_id,
+            Task.project_id == project_id,
+        )
+    ).all()
+    for task in tasks:
+        score = _score_text(tokens, f"{task.title} {task.description} {task.status}")
+        if score > 0:
+            hits.append(
+                RetrievalHit(
+                    record_type="task",
+                    record_id=task.id,
+                    title=f"{task.title} [{task.status}]",
+                    snippet=task.description[:320] or task.status,
+                    score=score,
+                    origin="observed_in_record",
+                )
+            )
+
+    questions = db.scalars(
+        select(OpenQuestion).where(
+            OpenQuestion.organization_id == organization_id,
+            OpenQuestion.project_id == project_id,
+        )
+    ).all()
+    for q in questions:
+        score = _score_text(tokens, f"{q.question} {q.description} {q.resolution_summary or ''}")
+        if score > 0:
+            hits.append(
+                RetrievalHit(
+                    record_type="open_question",
+                    record_id=q.id,
+                    title=q.question,
+                    snippet=(q.resolution_summary or q.description or q.status)[:320],
+                    score=score,
+                    origin="stated_by_member",
+                )
+            )
+
+    components = db.scalars(
+        select(CodeComponent).where(
+            CodeComponent.organization_id == organization_id,
+            CodeComponent.project_id == project_id,
+        )
+    ).all()
+    for comp in components:
+        score = _score_text(tokens, f"{comp.name} {comp.repo_path} {comp.description}")
+        if score > 0:
+            hits.append(
+                RetrievalHit(
+                    record_type="code_component",
+                    record_id=comp.id,
+                    title=comp.name,
+                    snippet=f"{comp.component_type} ({comp.repo_path}): {comp.description}"[:320],
+                    score=score,
+                    origin="observed_in_record",
+                )
+            )
+
+    # Conversations: ALWAYS exclude other users' private_ai conversations!
+    convos = db.scalars(
+        select(Conversation).where(
+            Conversation.organization_id == organization_id,
+            Conversation.project_id == project_id,
+        )
+    ).all()
+    allowed_convo_ids = {
+        c.id
+        for c in convos
+        if c.visibility == "project_shared"
+        or (include_private_user_ai and c.visibility == "private_ai" and c.owner_user_id == current_user_id)
+    }
+    if allowed_convo_ids:
+        messages = db.scalars(
+            select(Message).where(
+                Message.organization_id == organization_id,
+                Message.project_id == project_id,
+                Message.conversation_id.in_(allowed_convo_ids),
+            )
+        ).all()
+        for msg in messages:
+            score = _score_text(tokens, msg.content)
+            if score > 0:
+                hits.append(
+                    RetrievalHit(
+                        record_type="conversation_message",
+                        record_id=msg.id,
+                        title="Project conversation excerpt",
+                        snippet=msg.content[:320],
+                        score=score,
+                        origin="stated_by_member",
+                    )
+                )
+
+    hits.sort(key=lambda h: h.score, reverse=True)
+    return hits[:limit]
