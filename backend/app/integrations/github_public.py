@@ -8,7 +8,10 @@ import httpx
 from pydantic import BaseModel, ConfigDict
 
 from backend.app.core.errors import AppError
-from backend.app.security.url_safety import validate_public_github_url
+from backend.app.security.url_safety import (
+    assert_public_dns_resolution,
+    validate_public_github_url,
+)
 
 
 class PublicRepoMetadata(BaseModel):
@@ -30,6 +33,7 @@ def fetch_public_github_metadata(
 ) -> PublicRepoMetadata:
     """Fetch public GitHub repository metadata using strict SSRF validation."""
     normalized_url = validate_public_github_url(raw_url)
+    assert_public_dns_resolution("api.github.com")
     path_parts = urlparse(normalized_url).path.strip("/").split("/")
     owner, repo = path_parts[0], path_parts[1]
     api_url = f"https://api.github.com/repos/{owner}/{repo}"

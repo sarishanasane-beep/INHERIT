@@ -1,4 +1,4 @@
-const API_BASE = "/api/v1";
+const API_BASE = import.meta.env.VITE_API_BASE_URL || "/api/v1";
 
 export class ApiClientError extends Error {
   status: number;
@@ -30,6 +30,9 @@ export async function apiRequest<T>(
   });
 
   if (!resp.ok) {
+    if (resp.status === 401 && typeof window !== "undefined") {
+      window.dispatchEvent(new Event("inherit:unauthorized"));
+    }
     let code = "http_error";
     let message = `Request failed (${resp.status})`;
     try {

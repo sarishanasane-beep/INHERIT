@@ -23,6 +23,7 @@ from backend.app.core.errors import (
 from backend.app.core.logging import configure_logging, request_id_ctx
 from backend.app.db.base import Base
 from backend.app.db.session import create_db_engine, create_session_factory
+from backend.app.security.auth import build_auth_provider
 
 
 def create_app(
@@ -33,6 +34,9 @@ def create_app(
     """Construct and configure the INHERIT FastAPI application."""
     cfg = settings or get_settings()
     logger = configure_logging(cfg.inherit_log_level)
+
+    # Fail closed at startup if staging/production is misconfigured with dev_jwt auth.
+    build_auth_provider(cfg)
 
     engine = create_db_engine(cfg.database_url)
     if init_sqlite_schema and cfg.database_url.startswith("sqlite"):
@@ -78,24 +82,26 @@ def create_app(
         bucket.append(now)
 
         start = time.perf_counter()
-        response = await call_next(request)
-        duration_ms = round((time.perf_counter() - start) * 1000.0, 2)
-        response.headers["X-Request-ID"] = req_id
-        response.headers["X-Content-Type-Options"] = "nosniff"
-        response.headers["X-Frame-Options"] = "DENY"
-        logger.info(
-            "http_request",
-            extra={
-                "extra_fields": {
-                    "method": request.method,
-                    "path": request.url.path,
-                    "status_code": response.status_code,
-                    "duration_ms": duration_ms,
-                }
-            },
-        )
-        request_id_ctx.set(None)
-        return response
+        try:
+            response = await call_next(request)
+            duration_ms = round((time.perf_counter() - start) * 1000.0, 2)
+            response.headers["X-Request-ID"] = req_id
+            response.headers["X-Content-Type-Options"] = "nosniff"
+            response.headers["X-Frame-Options"] = "DENY"
+            logger.info(
+                "http_request",
+                extra={
+                    "extra_fields": {
+                        "method": request.method,
+                        "path": request.url.path,
+                        "status_code": response.status_code,
+                        "duration_ms": duration_ms,
+                    }
+                },
+            )
+            return response
+        finally:
+            request_id_ctx.set(None)
 
     app.add_exception_handler(AppError, app_error_handler)
     app.add_exception_handler(HTTPException, http_exception_handler)

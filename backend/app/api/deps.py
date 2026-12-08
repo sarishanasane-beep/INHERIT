@@ -31,10 +31,15 @@ def get_db(request: Request) -> Generator[Session, None, None]:
         db.close()
 
 
+def get_app_settings(request: Request) -> Settings:
+    """Return the Settings bound to this FastAPI app instance."""
+    return getattr(request.app.state, "settings", get_settings())
+
+
 def get_current_user(
     authorization: str | None = Header(default=None),
     db: Session = Depends(get_db),
-    settings: Settings = Depends(get_settings),
+    settings: Settings = Depends(get_app_settings),
 ) -> User:
     """Authenticate caller via configured AuthProvider and resolve User record."""
     if not authorization or not authorization.lower().startswith("bearer "):
@@ -55,6 +60,8 @@ def get_current_user(
         )
         db.add(user)
         db.flush()
+    if not user.is_active:
+        raise AuthError("User account is inactive.")
     return user
 
 

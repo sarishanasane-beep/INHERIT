@@ -28,7 +28,7 @@ from backend.app.models.knowledge import (
     TechnicalDecision,
 )
 from backend.app.models.operations import IntegrationConnection
-from backend.app.models.tenancy import Project, User
+from backend.app.models.tenancy import OrganizationMember, Project, User
 from backend.app.repositories.tenant import get_scoped_or_404
 from backend.app.schemas.api import (
     CodeComponentCreate,
@@ -65,6 +65,24 @@ from backend.app.services.document_service import (
 )
 
 router = APIRouter(prefix="/organizations/{organization_id}/projects/{project_id}")
+
+
+def _verify_org_user_reference(
+    db: Session,
+    organization_id: str,
+    target_user_id: str | None,
+) -> None:
+    """Prevent assigning or linking users from outside the tenant organization."""
+    if target_user_id is None:
+        return
+    membership = db.scalar(
+        select(OrganizationMember).where(
+            OrganizationMember.organization_id == organization_id,
+            OrganizationMember.user_id == target_user_id,
+        )
+    )
+    if membership is None:
+        raise NotFoundError("Referenced user does not belong to this organization.")
 
 
 @router.get("/overview")
@@ -136,6 +154,7 @@ def create_task(
         db, organization_id, project_id, current_user, allowed_roles=PROJECT_WRITE_ROLES
     )
     activate_tenant_context(db, organization_id)
+    _verify_org_user_reference(db, organization_id, payload.assignee_user_id)
 
     task = Task(
         organization_id=organization_id,
@@ -204,6 +223,8 @@ def list_tasks(
     organization_id: str,
     project_id: str,
     status_filter: str | None = Query(default=None),
+    limit: int = Query(default=100, ge=1, le=200),
+    offset: int = Query(default=0, ge=0),
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ) -> list[TaskOut]:
@@ -215,7 +236,7 @@ def list_tasks(
     stmt = select(Task).where(Task.organization_id == organization_id, Task.project_id == project_id)
     if status_filter:
         stmt = stmt.where(Task.status == status_filter)
-    tasks = db.scalars(stmt.order_by(Task.created_at.desc())).all()
+    tasks = db.scalars(stmt.order_by(Task.created_at.desc()).limit(limit).offset(offset)).all()
     return [
         TaskOut(
             id=t.id,
@@ -250,6 +271,8 @@ def update_task(
 
     task = get_scoped_or_404(db, Task, task_id, organization_id, project_id, "Task not found.")
     updates = payload.model_dump(exclude_unset=True)
+    if "assignee_user_id" in updates:
+        _verify_org_user_reference(db, organization_id, updates["assignee_user_id"])
     for field, new_val in updates.items():
         if field == "status" and new_val is not None:
             new_val = new_val.value
@@ -760,6 +783,7 @@ def create_open_question(
         db, organization_id, project_id, current_user, allowed_roles=PROJECT_WRITE_ROLES
     )
     activate_tenant_context(db, organization_id)
+    _verify_org_user_reference(db, organization_id, payload.assigned_user_id)
 
     q = OpenQuestion(
         organization_id=organization_id,
@@ -842,7 +866,10 @@ def update_open_question(
     q = get_scoped_or_404(
         db, OpenQuestion, question_id, organization_id, project_id, "Open question not found."
     )
-    for field, val in payload.model_dump(exclude_unset=True).items():
+    updates = payload.model_dump(exclude_unset=True)
+    if "assigned_user_id" in updates:
+        _verify_org_user_reference(db, organization_id, updates["assigned_user_id"])
+    for field, val in updates.items():
         setattr(q, field, val)
     db.flush()
     return QuestionOut(
@@ -872,6 +899,7 @@ def create_code_component(
         db, organization_id, project_id, current_user, allowed_roles=PROJECT_WRITE_ROLES
     )
     activate_tenant_context(db, organization_id)
+    _verify_org_user_reference(db, organization_id, payload.owner_user_id)
 
     comp = CodeComponent(
         organization_id=organization_id,

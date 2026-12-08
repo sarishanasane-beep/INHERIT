@@ -9,6 +9,8 @@ from sqlalchemy import (
     DateTime,
     Float,
     ForeignKey,
+    ForeignKeyConstraint,
+    Index,
     Integer,
     String,
     Text,
@@ -81,6 +83,15 @@ class IntegrationConnection(Base, UUIDPrimaryKeyMixin, TimestampMixin, Organizat
     """External integration metadata (e.g., SSRF-validated public GitHub repo)."""
 
     __tablename__ = "integration_connections"
+    __table_args__ = (
+        ForeignKeyConstraint(
+            ["organization_id", "project_id"],
+            ["projects.organization_id", "projects.id"],
+            ondelete="CASCADE",
+            name="fk_integration_connections_org_project",
+        ),
+        Index("ix_integration_conn_org_proj", "organization_id", "project_id"),
+    )
 
     project_id: Mapped[str] = mapped_column(String(36), nullable=False, index=True)
     provider: Mapped[str] = mapped_column(String(48), nullable=False)

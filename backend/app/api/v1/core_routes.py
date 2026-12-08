@@ -5,11 +5,17 @@ from __future__ import annotations
 import json
 
 from fastapi import APIRouter, Depends, Query
-from sqlalchemy import func, select
+from fastapi.responses import JSONResponse
+from sqlalchemy import func, select, text
 from sqlalchemy.orm import Session
 
-from backend.app.api.deps import activate_tenant_context, get_current_user, get_db
-from backend.app.core.config import Settings, get_settings
+from backend.app.api.deps import (
+    activate_tenant_context,
+    get_app_settings,
+    get_current_user,
+    get_db,
+)
+from backend.app.core.config import Settings
 from backend.app.core.errors import ConflictError, ForbiddenError, NotFoundError
 from backend.app.db.base import utc_now
 from backend.app.models.operations import AuditLog, Notification
@@ -47,15 +53,49 @@ router = APIRouter()
 
 @router.get("/health")
 def health_check() -> dict[str, str]:
-    """Liveness probe endpoint."""
+    """Liveness probe endpoint (does not depend on external AI/DB services)."""
     return {"status": "ok", "service": "inherit-api"}
+
+
+@router.get("/ready")
+def readiness_check(
+    db: Session = Depends(get_db),
+    settings: Settings = Depends(get_app_settings),
+):
+    """Readiness probe reporting DB, worker, and AI provider status safely."""
+    db_ok = False
+    try:
+        db.execute(text("SELECT 1"))
+        db_ok = True
+    except Exception:
+        db_ok = False
+
+    if settings.ai_provider_mode == "mock":
+        ai_status = "mock_ready"
+    elif (
+        settings.inherit_env in {"development", "test"}
+        and settings.allow_dev_ai_provider
+        and bool(settings.bharatcode_api_key and settings.bharatcode_base_url and settings.bharatcode_model)
+    ):
+        ai_status = "dev_bharatcode_configured"
+    else:
+        ai_status = "unavailable_or_unconfigured"
+
+    payload = {
+        "app_alive": True,
+        "database_available": db_ok,
+        "worker_mode": "in_repo_tenant_runner",
+        "ai_provider": ai_status,
+    }
+    status_code = 200 if db_ok else 503
+    return JSONResponse(status_code=status_code, content=payload)
 
 
 @router.post("/auth/dev-login", response_model=DevLoginResponse)
 def dev_login(
     payload: DevLoginRequest,
     db: Session = Depends(get_db),
-    settings: Settings = Depends(get_settings),
+    settings: Settings = Depends(get_app_settings),
 ) -> DevLoginResponse:
     """Development/test-only token issuance; disabled in staging and production."""
     if settings.inherit_env not in {"development", "test"} or settings.auth_provider_mode != "dev_jwt":

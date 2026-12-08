@@ -74,7 +74,12 @@ class DevJwtAuthProvider(AuthProvider):
 
     def verify_token(self, token: str) -> AuthUser:
         try:
-            payload = jwt.decode(token, self._secret, algorithms=["HS256"])
+            payload = jwt.decode(
+                token,
+                self._secret,
+                algorithms=["HS256"],
+                options={"require": ["exp", "sub"], "verify_exp": True},
+            )
         except jwt.PyJWTError as exc:
             raise AuthError("Invalid or expired authentication token.") from exc
 
@@ -99,7 +104,13 @@ class OIDCJwksAuthProvider(AuthProvider):
     def verify_token(self, token: str) -> AuthUser:
         try:
             signing_key = self._jwk_client.get_signing_key_from_jwt(token)
-            options = {"verify_aud": bool(self._audience)}
+            options = {
+                "require": ["exp", "sub"],
+                "verify_exp": True,
+                "verify_nbf": True,
+                "verify_iss": bool(self._issuer),
+                "verify_aud": bool(self._audience),
+            }
             payload = jwt.decode(
                 token,
                 signing_key.key,

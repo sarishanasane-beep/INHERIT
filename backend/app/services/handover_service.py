@@ -299,6 +299,17 @@ def create_new_handover_version(
     handover = get_scoped_or_404(
         db, Handover, handover_id, organization_id, project_id, "Handover not found."
     )
+    prior_versions = db.scalars(
+        select(HandoverVersion).where(
+            HandoverVersion.organization_id == organization_id,
+            HandoverVersion.project_id == project_id,
+            HandoverVersion.handover_id == handover.id,
+        )
+    ).all()
+    for pv in prior_versions:
+        if pv.status in {"draft", "awaiting_project_approval"}:
+            pv.status = "superseded"
+
     next_ver = handover.current_version_number + 1
     handover.current_version_number = next_ver
     handover.status = "draft"
@@ -384,8 +395,12 @@ def approve_handover_version(
     )
     if version.handover_id != handover.id:
         raise ValidationDomainError("Version does not belong to the specified handover.")
-    if version.status == "revoked":
-        raise ConflictError("Cannot approve a revoked handover version.")
+    if version.status in {"revoked", "superseded"}:
+        raise ConflictError(f"Cannot approve a {version.status} handover version.")
+    if version.version_number != handover.current_version_number:
+        raise ConflictError("Approvals apply only to the current handover version.")
+    if version.is_immutable:
+        raise ConflictError("Handover version is already locked after approval.")
 
     if approval_type == "departing_member":
         if approver.user_id != handover.departing_user_id:
@@ -472,10 +487,21 @@ def publish_and_grant_handover(
         project_id,
         "Handover version not found.",
     )
+    if version.handover_id != handover.id:
+        raise ValidationDomainError("Version does not belong to the specified handover.")
     if version.status not in {"approved", "approved_without_departing_member", "published"}:
         raise ConflictError(
             "Only an approved handover version may be published to incoming members."
         )
+    grantee_member = db.scalar(
+        select(ProjectMember).where(
+            ProjectMember.organization_id == organization_id,
+            ProjectMember.project_id == project_id,
+            ProjectMember.user_id == grantee_user_id,
+        )
+    )
+    if grantee_member is None:
+        raise ValidationDomainError("Grantee must be an authorized member of this project.")
 
     version.status = "published"
     version.is_immutable = True

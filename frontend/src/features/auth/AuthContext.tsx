@@ -1,4 +1,4 @@
-import React, { createContext, useContext, useState } from "react";
+import React, { createContext, useContext, useEffect, useState } from "react";
 import { apiRequest } from "../../lib/api";
 import type { User } from "../../types/api";
 
@@ -23,6 +23,19 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     return raw ? (JSON.parse(raw) as User) : null;
   });
 
+  function logout() {
+    sessionStorage.removeItem(STORAGE_TOKEN_KEY);
+    sessionStorage.removeItem(STORAGE_USER_KEY);
+    setToken(null);
+    setUser(null);
+  }
+
+  useEffect(() => {
+    const onUnauth = () => logout();
+    window.addEventListener("inherit:unauthorized", onUnauth);
+    return () => window.removeEventListener("inherit:unauthorized", onUnauth);
+  }, []);
+
   async function devLogin(email: string, displayName: string) {
     const res = await apiRequest<{
       access_token: string;
@@ -42,13 +55,6 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     sessionStorage.setItem(STORAGE_USER_KEY, JSON.stringify(nextUser));
     setToken(res.access_token);
     setUser(nextUser);
-  }
-
-  function logout() {
-    sessionStorage.removeItem(STORAGE_TOKEN_KEY);
-    sessionStorage.removeItem(STORAGE_USER_KEY);
-    setToken(null);
-    setUser(null);
   }
 
   return (

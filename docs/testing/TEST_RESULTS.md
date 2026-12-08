@@ -1,16 +1,18 @@
 # INHERIT — Test Results Log
 
-## Full Verification Run (2026-12-09)
-1. **Backend pytest (`.\.venv\Scripts\python.exe -m pytest -v`):**
-   - `21 passed, 0 failed` in `18.15s`
-   - Covers `test_phase0_validation.py` (16), `test_tenancy_and_migrations.py` (3), and `test_end_to_end_mvp_api.py` (2)
-2. **Phase 0 deterministic runner (`.\.venv\Scripts\python.exe scripts/phase0_spike.py`):**
-   - Exited `0` (`Phase 0 deterministic validation PASSED.`)
-3. **Frontend Vitest (`npm test` inside `frontend/`):**
-   - `1 test file passed, 3 passed, 0 failed` (`3.45s`)
-4. **Frontend TypeScript & Vite production build (`npm run build` inside `frontend/`):**
-   - Exited `0` (`tsc -b && vite build`, built in `4.71s`)
-5. **Alembic migration round-trip (`alembic upgrade head -> downgrade base -> upgrade head`):**
-   - Exited `0` on SQLite (`20261209_0001_initial_schema`, `20261209_0002_postgresql_rls`)
-6. **PostgreSQL RLS live test:**
-   - Not executed (no local PostgreSQL or Docker available on host).
+## Engineering Hardening Verification Run (2026-12-09)
+- **Backend Pytest (`.\.venv\Scripts\python.exe -m pytest -v`):**
+  - **Passed:** `30`
+  - **Failed:** `0`
+  - **Skipped:** `1` (`test_live_postgresql_rls_non_superuser_isolation` — `TEST_DATABASE_URL` not configured)
+  - **Duration:** `29.91s`
+- **Phase 0 Deterministic Spike (`.\.venv\Scripts\python.exe scripts/phase0_spike.py`):**
+  - **Result:** Exit code `0` (`Phase 0 deterministic validation PASSED.`)
+- **Alembic Migration Round-Trip (`0001 -> 0002 -> 0003 -> base -> head` on temporary SQLite):**
+  - **Result:** Exit code `0`
+- **Frontend Vitest (`npm test` inside `frontend/`):**
+  - **Passed:** `4` (`1` test file)
+  - **Failed:** `0`
+  - **Duration:** `4.10s`
+- **Frontend TypeScript & Vite Production Build (`npm run build` inside `frontend/`):**
+  - **Result:** Exit code `0` (`tsc -b && vite build`, `4.69s`)

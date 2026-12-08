@@ -11,7 +11,7 @@ from sqlalchemy.orm import Session
 from backend.app.ai.providers.factory import build_ai_provider
 from backend.app.ai.retrieval.keyword_search import search_project_knowledge
 from backend.app.api.deps import activate_tenant_context, get_current_user, get_db
-from backend.app.core.errors import ForbiddenError, NotFoundError
+from backend.app.core.errors import ForbiddenError, NotFoundError, ValidationDomainError
 from backend.app.db.base import utc_now
 from backend.app.models.collaboration import Conversation, Message
 from backend.app.models.handover import (
@@ -639,6 +639,8 @@ def revoke_handover_grant(
     grant = get_scoped_or_404(
         db, HandoverAccessGrant, grant_id, organization_id, project_id, "Access grant not found."
     )
+    if grant.handover_id != handover_id:
+        raise NotFoundError("Access grant not found for this handover.")
     grant.revoked_at = utc_now()
     record_audit_log(
         db,
@@ -749,6 +751,8 @@ def acknowledge_handover(
         project_id,
         "Handover version not found.",
     )
+    if version.handover_id != handover_id:
+        raise ValidationDomainError("Version does not belong to the specified handover.")
     if version.status != "published":
         raise ForbiddenError("Only a published handover version can be acknowledged.")
 

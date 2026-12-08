@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import uuid
 from pathlib import Path
 from typing import Protocol
@@ -77,6 +78,15 @@ def validate_upload(
         mime.startswith(prefix) for prefix in ALLOWED_MIME_PREFIXES
     ):
         raise ValidationDomainError(f"Unsupported MIME type '{mime}'.")
+
+    # Signature / structural verification beyond filename extension and MIME header
+    if ext == ".pdf" and not data.lstrip().startswith(b"%PDF-"):
+        raise ValidationDomainError("File does not carry a valid PDF signature.")
+    if ext == ".json":
+        try:
+            json.loads(data.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise ValidationDomainError("Uploaded .json file is not valid UTF-8 JSON.") from exc
 
     active_scanner = scanner or DevNoOpMalwareScanner()
     active_scanner.scan_bytes(data, ext)

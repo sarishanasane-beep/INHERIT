@@ -20,6 +20,9 @@ target_metadata = Base.metadata
 
 
 def _get_url() -> str:
+    x_args = context.get_x_argument(as_dictionary=True)
+    if x_args.get("url"):
+        return str(x_args["url"])
     configured = config.get_main_option("sqlalchemy.url")
     if configured:
         return configured

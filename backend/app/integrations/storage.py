@@ -20,6 +20,10 @@ class ObjectStorage(ABC):
     def get_bytes(self, organization_id: str, storage_key: str) -> bytes:
         """Retrieve document bytes for an authorized organization."""
 
+    @abstractmethod
+    def delete_bytes(self, organization_id: str, storage_key: str) -> None:
+        """Delete stored bytes cleanly during upload error rollback."""
+
 
 class LocalObjectStorage(ObjectStorage):
     """Development-only local filesystem storage isolated under a configured root."""
@@ -49,6 +53,11 @@ class LocalObjectStorage(ObjectStorage):
             raise NotFoundError("Stored document content not found.")
         return path.read_bytes()
 
+    def delete_bytes(self, organization_id: str, storage_key: str) -> None:
+        path = self._safe_path(organization_id, storage_key)
+        if path.is_file():
+            path.unlink()
+
 
 class S3ObjectStorageStub(ObjectStorage):
     """Placeholder boundary for production S3-compatible object storage."""
@@ -59,6 +68,11 @@ class S3ObjectStorageStub(ObjectStorage):
         )
 
     def get_bytes(self, organization_id: str, storage_key: str) -> bytes:
+        raise NotImplementedError(
+            "Configure S3 credentials and boto3 adapter before using s3_stub storage."
+        )
+
+    def delete_bytes(self, organization_id: str, storage_key: str) -> None:
         raise NotImplementedError(
             "Configure S3 credentials and boto3 adapter before using s3_stub storage."
         )

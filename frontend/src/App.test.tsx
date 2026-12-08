@@ -1,15 +1,29 @@
-import { render, screen } from "@testing-library/react";
-import { describe, expect, it } from "vitest";
+import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 import App from "./App";
 import { StatusBadge } from "./components/StatusBadge";
 import { sanitizeHtml } from "./lib/sanitize";
 
+function mockJsonResponse(body: unknown, status = 200) {
+  return Promise.resolve(
+    new Response(JSON.stringify(body), {
+      status,
+      headers: { "Content-Type": "application/json" },
+    })
+  );
+}
+
 describe("INHERIT Frontend", () => {
-  it("renders LoginPage when unauthenticated", () => {
+  beforeEach(() => {
     sessionStorage.clear();
+    vi.restoreAllMocks();
+  });
+
+  it("renders LoginPage when unauthenticated and blocks workspace access", () => {
     render(<App />);
     expect(screen.getByText("INHERIT")).toBeInTheDocument();
     expect(screen.getByRole("button", { name: /sign in/i })).toBeInTheDocument();
+    expect(screen.queryByLabelText("Organization")).not.toBeInTheDocument();
   });
 
   it("distinguishes AI interpretations and dispositions visually", () => {
@@ -28,5 +42,153 @@ describe("INHERIT Frontend", () => {
   it("sanitizes script tags and unsafe attributes", () => {
     const clean = sanitizeHtml('<p>Safe</p><script>alert("xss")</script>');
     expect(clean).toBe("<p>Safe</p>");
+  });
+
+  it("exercises workspace org/project, task creation/edit, assistant citations, handover review, and 403 error display", async () => {
+    sessionStorage.setItem("inherit_dev_token", "tok-123");
+    sessionStorage.setItem(
+      "inherit_dev_user",
+      JSON.stringify({ id: "u-1", email: "lead@inherit.local", display_name: "Lead" })
+    );
+
+    const tasksState = [
+      {
+        id: "t-1",
+        organization_id: "org-1",
+        project_id: "proj-1",
+        title: "Initial task",
+        description: "",
+        status: "in_progress",
+        priority: "high",
+        assignee_user_id: null,
+        creator_user_id: "u-1",
+        created_at: "2026-12-09T00:00:00Z",
+        updated_at: "2026-12-09T00:00:00Z",
+      },
+    ];
+
+    const fetchMock = vi.fn((url: string, init?: RequestInit) => {
+      if (url.endsWith("/organizations")) {
+        return mockJsonResponse([
+          { id: "org-1", name: "Acme Eng", slug: "acme-eng", owner_user_id: "u-1", ai_daily_token_limit: 100000, role: "org_owner" },
+        ]);
+      }
+      if (url.endsWith("/organizations/org-1/projects")) {
+        return mockJsonResponse([
+          { id: "proj-1", organization_id: "org-1", name: "Gateway", slug: "gateway", description: "Core", goals: "", tech_stack: "", status: "active", repository_url: null, role: "project_owner" },
+        ]);
+      }
+      if (url.endsWith("/notifications")) {
+        return mockJsonResponse([]);
+      }
+      if (url.endsWith("/overview")) {
+        return mockJsonResponse({
+          project: { name: "Gateway", description: "Core", tech_stack: "FastAPI", your_role: "project_owner" },
+          counts: { tasks_total: tasksState.length },
+        });
+      }
+      if (url.endsWith("/tasks") && (!init?.method || init.method === "GET")) {
+        return mockJsonResponse(tasksState);
+      }
+      if (url.endsWith("/tasks") && init?.method === "POST") {
+        const body = JSON.parse(String(init.body));
+        const created = {
+          ...tasksState[0],
+          id: "t-2",
+          title: body.title,
+          status: "to_do",
+        };
+        tasksState.push(created);
+        return mockJsonResponse(created, 201);
+      }
+      if (url.endsWith("/tasks/t-1") && init?.method === "PATCH") {
+        tasksState[0].status = "blocked";
+        return mockJsonResponse(tasksState[0]);
+      }
+      if (url.endsWith("/assistant/ask") && init?.method === "POST") {
+        return mockJsonResponse(
+          {
+            message_id: "m-1",
+            answer: "Grounded summary from permitted sources (src-1): HMAC verified.",
+            uncertainty_note: "Verify cited sources.",
+            citations: [{ record_id: "src-1", record_type: "source", title: "Architecture Doc" }],
+          },
+          201
+        );
+      }
+      if (url.endsWith("/handovers") && (!init?.method || init.method === "GET")) {
+        return mockJsonResponse([
+          {
+            id: "ho-1",
+            title: "Lead Transition",
+            departing_user_id: "u-1",
+            status: "draft",
+            current_version_number: 1,
+            created_at: "2026-12-09T00:00:00Z",
+          },
+        ]);
+      }
+      if (url.endsWith("/handovers/ho-1/versions")) {
+        return mockJsonResponse([
+          {
+            id: "hv-1",
+            version_number: 1,
+            status: "draft",
+            is_immutable: false,
+            change_summary: "Initial draft",
+            items: [{ id: "hi-1", task_id: "t-1", task_status_snapshot: "in_progress", disposition: "needs_rework" }],
+            approvals: [],
+          },
+        ]);
+      }
+      if (url.endsWith("/handovers/ho-1/approve")) {
+        return mockJsonResponse(
+          { error: { code: "forbidden", message: "Insufficient permissions." } },
+          403
+        );
+      }
+      return mockJsonResponse([]);
+    });
+
+    vi.stubGlobal("fetch", fetchMock);
+    render(<App />);
+
+    // Overview loads real project
+    expect(await screen.findByText("Gateway")).toBeInTheDocument();
+
+    // Switch to Tasks tab, create task, update status
+    fireEvent.click(screen.getByRole("button", { name: /^tasks$/i }));
+    expect(await screen.findByText("Initial task")).toBeInTheDocument();
+
+    fireEvent.change(screen.getByPlaceholderText(/new task title/i), {
+      target: { value: "Verify RLS" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: /add task/i }));
+    await waitFor(() => expect(screen.getByText("Verify RLS")).toBeInTheDocument());
+
+    fireEvent.change(screen.getByLabelText("Status for Initial task"), {
+      target: { value: "blocked" },
+    });
+    await waitFor(() =>
+      expect(fetchMock).toHaveBeenCalledWith(
+        expect.stringContaining("/tasks/t-1"),
+        expect.objectContaining({ method: "PATCH" })
+      )
+    );
+
+    // Switch to AI Assistant tab and ask question -> verify citations render
+    fireEvent.click(screen.getByRole("button", { name: /ai assistant/i }));
+    fireEvent.change(screen.getByPlaceholderText(/ask a question/i), {
+      target: { value: "How does HMAC work?" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: /^ask$/i }));
+    expect(await screen.findByText(/\[source\] Architecture Doc/i)).toBeInTheDocument();
+
+    // Switch to Handovers tab, review versions, trigger 403 permission error
+    fireEvent.click(screen.getByRole("button", { name: /handovers/i }));
+    fireEvent.click(await screen.findByRole("button", { name: /review versions/i }));
+    expect(await screen.findByText(/disposition: needs rework/i)).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: /^approve version$/i }));
+    expect(await screen.findByRole("alert")).toHaveTextContent(/insufficient permissions/i);
   });
 });
