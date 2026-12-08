@@ -8,6 +8,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from backend.app.core.errors import ForbiddenError, NotFoundError
+from backend.app.db.session import set_tenant_context
 from backend.app.models.handover import HandoverAccessGrant
 from backend.app.models.tenancy import OrganizationMember, Project, ProjectMember, User
 
@@ -32,7 +33,8 @@ def require_org_member(
     user: User,
     allowed_roles: set[str] | None = None,
 ) -> OrganizationMember:
-    """Verify the user belongs to the organization (and holds an allowed role)."""
+    """Bind tenant context and verify user belongs to the organization."""
+    set_tenant_context(db, organization_id)
     membership = db.scalar(
         select(OrganizationMember).where(
             OrganizationMember.organization_id == organization_id,
@@ -52,6 +54,7 @@ def require_project_in_org(
     project_id: str,
 ) -> Project:
     """Verify that the project exists and belongs to the specified organization."""
+    set_tenant_context(db, organization_id)
     project = db.scalar(
         select(Project).where(
             Project.organization_id == organization_id,

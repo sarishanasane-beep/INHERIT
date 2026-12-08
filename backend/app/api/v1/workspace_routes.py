@@ -632,6 +632,7 @@ async def upload_document(
         description=description,
         document_type=document_type,
         existing_document_id=existing_document_id,
+        max_bytes=settings.max_upload_bytes,
     )
     return DocumentOut(
         id=doc.id,

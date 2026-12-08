@@ -264,3 +264,64 @@ def test_health_readiness_and_worker_reliability(tmp_path: Path) -> None:
         rj = db.get(BackgroundJob, revoked_id)
         assert rj is not None
         assert rj.error_category == "PermissionError"
+
+
+def test_oidc_staging_fail_closed_nbf_and_upload_size_limit(tmp_path: Path) -> None:
+    """Verify OIDC staging config checks, future nbf token rejection, and max_upload_bytes enforcement."""
+    with pytest.raises(RuntimeError, match="AUTH_ISSUER and AUTH_AUDIENCE"):
+        create_app(
+            Settings(
+                inherit_env="production",
+                auth_provider_mode="oidc_jwks",
+                auth_jwks_url="https://idp.example.com/.well-known/jwks.json",
+                database_url="sqlite:///./unused.db",
+            )
+        )
+
+    db_file = tmp_path / "size_limit.db"
+    storage_dir = tmp_path / "storage"
+    settings = Settings(
+        inherit_env="test",
+        database_url=f"sqlite:///{db_file.as_posix()}",
+        auth_provider_mode="dev_jwt",
+        auth_jwt_secret="super-secret-test-jwt-key-32bytes!",
+        local_storage_root=storage_dir.as_posix(),
+        ai_provider_mode="mock",
+        max_upload_bytes=32,
+    )
+    app = create_app(settings, init_sqlite_schema=True)
+    client = TestClient(app)
+    provider = DevJwtAuthProvider(settings)
+
+    # Future nbf token must fail
+    future_nbf = jwt.encode(
+        {
+            "sub": "dev:nbf@e.com",
+            "email": "nbf@e.com",
+            "nbf": int((datetime.now(timezone.utc) + timedelta(minutes=10)).timestamp()),
+            "exp": int((datetime.now(timezone.utc) + timedelta(minutes=20)).timestamp()),
+        },
+        settings.auth_jwt_secret,
+        algorithm="HS256",
+    )
+    assert client.get("/api/v1/auth/me", headers={"Authorization": f"Bearer {future_nbf}"}).status_code == 401
+
+    owner = client.post("/api/v1/auth/dev-login", json={"email": "o@e.com", "display_name": "O"}).json()
+    h = {"Authorization": f"Bearer {owner['access_token']}"}
+    org = client.post("/api/v1/organizations", json={"name": "Size Org", "slug": "size-org"}, headers=h).json()
+    proj = client.post(
+        f"/api/v1/organizations/{org['id']}/projects",
+        json={"name": "Size Proj", "slug": "size-proj"},
+        headers=h,
+    ).json()
+
+    # File larger than max_upload_bytes=32 must fail with 422 without leaving stored bytes
+    oversize = client.post(
+        f"/api/v1/organizations/{org['id']}/projects/{proj['id']}/documents",
+        files={"file": ("big.md", b"x" * 64, "text/markdown")},
+        headers=h,
+    )
+    assert oversize.status_code == 422
+    org_dir = storage_dir / org["id"]
+    assert not org_dir.exists() or list(org_dir.glob("*")) == []
+    _ = provider

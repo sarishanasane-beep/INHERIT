@@ -61,7 +61,12 @@ def create_app(
     )
 
     rate_buckets: dict[str, deque[float]] = defaultdict(deque)
-    rate_limit = 300 if cfg.inherit_env in {"development", "test"} else 120
+    if cfg.inherit_env == "test":
+        rate_limit = 2000
+    elif cfg.inherit_env == "development":
+        rate_limit = 300
+    else:
+        rate_limit = 120
 
     @app.middleware("http")
     async def request_context_and_rate_limit(request: Request, call_next):
@@ -74,6 +79,17 @@ def create_app(
         while bucket and now - bucket[0] > 60.0:
             bucket.popleft()
         if len(bucket) >= rate_limit:
+            logger.warning(
+                "http_rate_limited",
+                extra={
+                    "extra_fields": {
+                        "method": request.method,
+                        "path": request.url.path,
+                        "status_code": 429,
+                    }
+                },
+            )
+            request_id_ctx.set(None)
             return JSONResponse(
                 status_code=429,
                 content=build_error_payload("rate_limited", "Too many requests."),

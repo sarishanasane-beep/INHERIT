@@ -18,7 +18,7 @@ jobs:
         ports:
           - 5432:5432
         options: >-
-          --health-cmd pg_isready
+          --health-cmd "pg_isready -U postgres -d inherit_test"
           --health-interval 10s
           --health-timeout 5s
           --health-retries 5
@@ -28,6 +28,7 @@ jobs:
       AUTH_JWT_SECRET: ci-only-test-jwt-secret-key-32-bytes
       TEST_DATABASE_URL: postgresql+psycopg://postgres:postgres@localhost:5432/inherit_test
       DATABASE_URL: postgresql+psycopg://postgres:postgres@localhost:5432/inherit_test
+      INHERIT_REQUIRE_PG_RLS: "1"
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -40,10 +41,8 @@ jobs:
         run: |
           python scripts/seed_dev_db.py
           python scripts/seed_dev_db.py
-      - name: Run full pytest suite (must execute live PostgreSQL RLS suite without skip)
-        run: |
-          python -m pytest -v -rs
-          python -m pytest -v backend/tests/test_postgresql_rls.py -k test_live_postgresql_rls_non_superuser_isolation
+      - name: Run full pytest suite (fails if live PostgreSQL RLS test is skipped)
+        run: python -m pytest -v -rs backend/tests
       - name: Run Phase 0 deterministic validation spike
         run: python scripts/phase0_spike.py
 

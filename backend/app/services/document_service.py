@@ -26,6 +26,7 @@ def upload_project_document(
     description: str = "",
     document_type: str = "technical_doc",
     existing_document_id: str | None = None,
+    max_bytes: int | None = None,
 ) -> tuple[Document, DocumentVersion, SourceRecordModel]:
     """Validate, store bytes safely, version the document, and register a SourceRecord."""
     settings = get_settings()
@@ -33,7 +34,7 @@ def upload_project_document(
         filename=filename,
         content_type=content_type,
         data=data,
-        max_bytes=settings.max_upload_bytes,
+        max_bytes=max_bytes if max_bytes is not None else settings.max_upload_bytes,
     )
     storage.put_bytes(organization_id, storage_key, data)
     try:

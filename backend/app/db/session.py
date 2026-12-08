@@ -57,12 +57,27 @@ def set_tenant_context(db: Session, organization_id: str) -> None:
         )
 
 
+def set_user_context(db: Session, user_id: str) -> None:
+    """Set transaction-local user identity context for self-scoped RLS policies."""
+    if not user_id or not user_id.strip():
+        raise ValueError("user_id must be a non-empty string.")
+    db.info["user_id"] = user_id
+    dialect = db.bind.dialect.name if db.bind is not None else ""
+    if dialect == "postgresql":
+        db.execute(
+            text("SELECT set_config('app.current_user_id', :user_id, true)"),
+            {"user_id": user_id},
+        )
+
+
 def clear_tenant_context(db: Session) -> None:
-    """Clear local tenant metadata on the session."""
+    """Clear local tenant and user metadata on the session."""
     db.info.pop("organization_id", None)
+    db.info.pop("user_id", None)
     dialect = db.bind.dialect.name if db.bind is not None else ""
     if dialect == "postgresql":
         db.execute(text("SELECT set_config('app.current_organization_id', '', true)"))
+        db.execute(text("SELECT set_config('app.current_user_id', '', true)"))
 
 
 @contextmanager

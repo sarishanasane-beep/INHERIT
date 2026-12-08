@@ -78,7 +78,7 @@ class DevJwtAuthProvider(AuthProvider):
                 token,
                 self._secret,
                 algorithms=["HS256"],
-                options={"require": ["exp", "sub"], "verify_exp": True},
+                options={"require": ["exp", "sub"], "verify_exp": True, "verify_nbf": True},
             )
         except jwt.PyJWTError as exc:
             raise AuthError("Invalid or expired authentication token.") from exc
@@ -97,6 +97,11 @@ class OIDCJwksAuthProvider(AuthProvider):
     def __init__(self, settings: Settings) -> None:
         if not settings.auth_jwks_url:
             raise RuntimeError("AUTH_JWKS_URL must be configured for oidc_jwks mode.")
+        if settings.inherit_env in {"staging", "production"}:
+            if not settings.auth_issuer or not settings.auth_audience:
+                raise RuntimeError(
+                    "AUTH_ISSUER and AUTH_AUDIENCE must be configured for oidc_jwks in staging/production."
+                )
         self._jwk_client = jwt.PyJWKClient(settings.auth_jwks_url)
         self._issuer = settings.auth_issuer or None
         self._audience = settings.auth_audience or None

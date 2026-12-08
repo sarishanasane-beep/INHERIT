@@ -13,9 +13,11 @@ from backend.app.ai.retrieval.keyword_search import search_project_knowledge
 from backend.app.api.deps import (
     TransactionalAPIRoute,
     activate_tenant_context,
+    get_app_settings,
     get_current_user,
     get_db,
 )
+from backend.app.core.config import Settings
 from backend.app.core.errors import ForbiddenError, NotFoundError, ValidationDomainError
 from backend.app.db.base import utc_now
 from backend.app.models.collaboration import Conversation, Message
@@ -229,13 +231,14 @@ async def run_knowledge_extraction(
     payload: KnowledgeExtractRequest,
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
+    settings: Settings = Depends(get_app_settings),
 ) -> list[dict]:
     require_project_member(
         db, organization_id, project_id, current_user, allowed_roles=PROJECT_WRITE_ROLES
     )
     activate_tenant_context(db, organization_id)
 
-    provider = build_ai_provider()
+    provider = build_ai_provider(settings)
     facts = await extract_claims_from_source(
         db=db,
         provider=provider,
@@ -411,13 +414,14 @@ async def ask_assistant(
     payload: AssistantAskRequest,
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
+    settings: Settings = Depends(get_app_settings),
 ) -> dict:
     require_project_member(
         db, organization_id, project_id, current_user, allowed_roles=PROJECT_WRITE_ROLES
     )
     activate_tenant_context(db, organization_id)
 
-    provider = build_ai_provider()
+    provider = build_ai_provider(settings)
     convo, msg, hits = await ask_project_assistant(
         db=db,
         provider=provider,

@@ -1,0 +1,361 @@
+import { expect, test } from "@playwright/test";
+import {
+  BACKEND_URL,
+  navBtn,
+  seedIsolatedWorkspace,
+  signInUi,
+  signOutUi,
+  uid,
+} from "./helpers";
+
+test.describe("INHERIT Core Continuity Journeys (A-F)", () => {
+  test("Journey A: Organization and project creation with persistent settings update", async ({
+    page,
+    request,
+  }) => {
+    const suffix = uid("ja");
+    const email = `lead-${suffix}@inherit.local`;
+    await signInUi(page, email, `Lead ${suffix}`);
+
+    // Create organization
+    await page.getByPlaceholder(/organization name/i).fill(`Telemetry Org ${suffix}`);
+    await page.getByPlaceholder(/slug \(e\.g\., acme-robotics\)/i).fill(`org-${suffix}`);
+    await page.getByRole("button", { name: /create organization/i }).click();
+
+    // Negative check: reject invalid uppercase slug on project creation
+    await expect(page.getByPlaceholder(/project name/i)).toBeVisible();
+    await page.getByPlaceholder(/project name/i).fill(`Gateway ${suffix}`);
+    await page.getByPlaceholder(/slug \(lowercase-hyphen\)/i).fill(`INVALID SLUG!`);
+    await page.getByRole("button", { name: /^create project$/i }).click();
+    await expect(page.getByRole("alert")).toBeVisible();
+    await page.getByRole("button", { name: /dismiss/i }).click();
+
+    // Create valid project
+    await page.getByPlaceholder(/slug \(lowercase-hyphen\)/i).fill(`proj-${suffix}`);
+    await page.getByPlaceholder(/short description/i).fill("Continuous edge ingestion.");
+    await page.getByRole("button", { name: /^create project$/i }).click();
+    await expect(page.getByRole("heading", { name: `Gateway ${suffix}` })).toBeVisible();
+
+    // Edit Project Settings and verify backend persistence after reload
+    await page.getByRole("button", { name: /edit project settings/i }).click();
+    await page.getByLabel(/edit project goals/i).fill("Zero silent telemetry drops.");
+    await page.getByLabel(/project status/i).selectOption("paused");
+    await page.getByRole("button", { name: /save project settings/i }).click();
+    await expect(page.getByText(/zero silent telemetry drops/i)).toBeVisible();
+
+    await page.reload();
+    await expect(page.getByText(/zero silent telemetry drops/i)).toBeVisible();
+    await expect(page.getByText(/^paused$/i)).toBeVisible();
+
+    // Verify backend state via API
+    const loginResp = await request.post(`${BACKEND_URL}/auth/dev-login`, {
+      data: { email, display_name: `Lead ${suffix}` },
+    });
+    const { access_token } = await loginResp.json();
+    const orgs = await (
+      await request.get(`${BACKEND_URL}/organizations`, {
+        headers: { Authorization: `Bearer ${access_token}` },
+      })
+    ).json();
+    expect(orgs.some((o: { slug: string }) => o.slug === `org-${suffix}`)).toBe(true);
+  });
+
+  test("Journey B: Team collaboration, member knowledge cards, tasks, dependencies & decisions", async ({
+    page,
+    request,
+  }) => {
+    const suffix = uid("jb");
+    const ws = await seedIsolatedWorkspace(request, suffix);
+    await signInUi(page, ws.leadEmail, `Lead ${suffix}`);
+
+    // Inspect member knowledge card
+    await navBtn(page, /team & cards/i).click();
+    const departingRow = page
+      .locator("div")
+      .filter({ hasText: ws.departingEmail })
+      .getByRole("button", { name: /knowledge card/i })
+      .first();
+    await departingRow.click();
+    await expect(page.getByText(/evidence sources linked/i)).toBeVisible();
+
+    // Tasks creation, dependency linking, status update, and reload persistence
+    await navBtn(page, /^tasks$/i).click();
+    await page.getByPlaceholder(/new task title/i).fill(`Schema Freeze ${suffix}`);
+    await page.getByRole("button", { name: /add task/i }).click();
+    await expect(page.getByText(`Schema Freeze ${suffix}`)).toBeVisible();
+
+    await page.getByPlaceholder(/new task title/i).fill(`DLQ Dedup ${suffix}`);
+    await page.getByLabel(/new task priority/i).selectOption("urgent");
+    await page.getByRole("button", { name: /add task/i }).click();
+    await expect(page.getByText(`DLQ Dedup ${suffix}`)).toBeVisible();
+
+    await page.getByLabel(`Status for DLQ Dedup ${suffix}`).selectOption("blocked");
+    const detailsBtn = page
+      .locator("div")
+      .filter({ hasText: `DLQ Dedup ${suffix}` })
+      .getByRole("button", { name: /details & history/i })
+      .first();
+    await detailsBtn.click();
+    await page.getByLabel(/depends on task/i).selectOption({ label: `Schema Freeze ${suffix}` });
+    await page.getByRole("button", { name: /^link$/i }).click();
+    await expect(page.getByText(`Schema Freeze ${suffix}`).first()).toBeVisible();
+
+    // Record technical decision
+    await navBtn(page, /^decisions$/i).click();
+    await page.getByPlaceholder(/decision title/i).fill(`ADR ${suffix}`);
+    await page.getByPlaceholder(/problem statement/i).fill("Out-of-order frames fail upsert.");
+    await page.getByPlaceholder(/chosen solution/i).fill("Deduplicate on (device_id, bucket).");
+    await page.getByPlaceholder(/^rationale$/i).fill("Idempotent retries.");
+    await page.getByRole("button", { name: /record decision/i }).click();
+    await expect(page.getByText(`ADR ${suffix}`)).toBeVisible();
+
+    // Reload and confirm persistence in Tasks
+    await page.reload();
+    await navBtn(page, /^tasks$/i).click();
+    await expect(page.getByLabel(`Status for DLQ Dedup ${suffix}`)).toHaveValue("blocked");
+  });
+
+  test("Journey C: Document upload, versioning, authorized download, invalid type rejection & deletion", async ({
+    page,
+    request,
+  }) => {
+    const suffix = uid("jc");
+    const ws = await seedIsolatedWorkspace(request, suffix);
+    await signInUi(page, ws.leadEmail, `Lead ${suffix}`);
+    await navBtn(page, /^documents$/i).click();
+
+    // Failure assertion: unsupported executable extension rejected with HTTP 422 alert
+    await page.getByLabel(/document file/i).setInputFiles({
+      name: "payload.exe",
+      mimeType: "application/octet-stream",
+      buffer: Buffer.from("MZ-rejected"),
+    });
+    await page.getByRole("button", { name: /upload document/i }).click();
+    await expect(page.getByRole("alert")).toBeVisible();
+    await page.getByRole("button", { name: /dismiss/i }).click();
+
+    // Upload v1 then v2 of Markdown document
+    await page.getByPlaceholder(/document title/i).fill(`Runbook ${suffix}`);
+    await page.getByLabel(/document file/i).setInputFiles({
+      name: "runbook.md",
+      mimeType: "text/markdown",
+      buffer: Buffer.from("v1: Replay interval is 30 seconds."),
+    });
+    await page.getByRole("button", { name: /upload document/i }).click();
+    await expect(page.getByRole("status")).toContainText(`Runbook ${suffix} (v1)`);
+
+    await page
+      .getByLabel(/update existing document/i)
+      .selectOption({ label: `New version of: Runbook ${suffix} (v1)` });
+    await page.getByLabel(/document file/i).setInputFiles({
+      name: "runbook.md",
+      mimeType: "text/markdown",
+      buffer: Buffer.from("v2: Replay interval is 30 seconds with 500-event batch cap."),
+    });
+    await page.getByRole("button", { name: /upload document/i }).click();
+    await expect(page.getByRole("status")).toContainText(`Runbook ${suffix} (v2)`);
+
+    // Verify Versions drawer and authorized Blob download
+    await page.getByRole("button", { name: /^versions$/i }).first().click();
+    await expect(page.getByText("Version v2")).toBeVisible();
+    await expect(page.getByText("Version v1")).toBeVisible();
+
+    const downloadPromise = page.waitForEvent("download");
+    await page.getByRole("button", { name: /^download$/i }).first().click();
+    const download = await downloadPromise;
+    expect(download.suggestedFilename()).toContain(`Runbook ${suffix}-v2`);
+
+    // Delete with explicit confirmation and assert gone across reload
+    await page.getByRole("button", { name: /^delete$/i }).first().click();
+    await page.getByRole("button", { name: /confirm delete/i }).click();
+    await expect(page.getByRole("status")).toContainText(/document deleted/i);
+
+    await page.reload();
+    await navBtn(page, /^documents$/i).click();
+    await expect(page.getByText(`Runbook ${suffix}`)).toHaveCount(0);
+  });
+
+  test("Journey D: Knowledge extraction, evidence provenance inspection, filtering & correction acceptance", async ({
+    page,
+    request,
+  }) => {
+    const suffix = uid("jd");
+    const ws = await seedIsolatedWorkspace(request, suffix);
+
+    // Seed source document via API
+    const upload = await request.post(
+      `${BACKEND_URL}/organizations/${ws.orgId}/projects/${ws.projId}/documents`,
+      {
+        headers: { Authorization: `Bearer ${ws.leadToken}` },
+        multipart: {
+          title: `HMAC Architecture ${suffix}`,
+          document_type: "overview",
+          file: {
+            name: "hmac.md",
+            mimeType: "text/markdown",
+            buffer: Buffer.from(
+              "PulseBridge validates per-device HMAC-SHA256 signatures and rejects malformed payloads with HTTP 400."
+            ),
+          },
+        },
+      }
+    );
+    expect(upload.status()).toBe(201);
+
+    await signInUi(page, ws.leadEmail, `Lead ${suffix}`);
+    await navBtn(page, /^knowledge$/i).click();
+
+    await page
+      .locator("div")
+      .filter({ hasText: `HMAC Architecture ${suffix} (v1)` })
+      .getByRole("button", { name: /extract claims/i })
+      .first()
+      .click();
+    await expect(page.getByRole("status")).toContainText(/extracted knowledge facts/i);
+
+    // Filter check: filtering to contradicted yields empty state, verified shows claim
+    await page.getByLabel(/filter by validation status/i).selectOption("contradicted");
+    await expect(page.getByText(/no facts match the selected filters/i)).toBeVisible();
+    await page.getByLabel(/filter by validation status/i).selectOption("");
+
+    // Inspect Evidence panel & resolve Correction Request
+    await page.getByRole("button", { name: /inspect evidence/i }).first().click();
+    await expect(page.getByText(/linked source records/i)).toBeVisible();
+    await expect(page.getByText(/rejects malformed payloads with HTTP 400/i).first()).toBeVisible();
+
+    await page.getByPlaceholder(/reason for correction/i).fill("Clarify 5-minute clock skew window");
+    await page
+      .getByPlaceholder(/suggested accurate statement/i)
+      .fill(
+        "PulseBridge validates HMAC-SHA256 signatures with 5-minute skew tolerance and returns HTTP 400 on malformed payloads."
+      );
+    await page.getByRole("button", { name: /submit correction request/i }).click();
+    await expect(page.getByRole("status")).toContainText(/correction request submitted/i);
+
+    await page.getByRole("button", { name: /^accept$/i }).first().click();
+    await expect(page.getByRole("status")).toContainText(/correction request resolved/i);
+
+    // Reload and confirm accepted claim persists
+    await page.reload();
+    await navBtn(page, /^knowledge$/i).click();
+    await expect(page.getByText(/5-minute skew tolerance/i).first()).toBeVisible();
+  });
+
+  test("Journey E: AI assistant grounded citations, unanswerable abstention & sharing", async ({
+    page,
+    request,
+  }) => {
+    const suffix = uid("je");
+    const ws = await seedIsolatedWorkspace(request, suffix);
+
+    const upload = await request.post(
+      `${BACKEND_URL}/organizations/${ws.orgId}/projects/${ws.projId}/documents`,
+      {
+        headers: { Authorization: `Bearer ${ws.leadToken}` },
+        multipart: {
+          title: `Batch Contract ${suffix}`,
+          document_type: "technical_doc",
+          file: {
+            name: "batch.md",
+            mimeType: "text/markdown",
+            buffer: Buffer.from(
+              "Dead-letter replay worker flushes batches capped at 500 events with a 30 second timeout."
+            ),
+          },
+        },
+      }
+    );
+    expect(upload.status()).toBe(201);
+
+    await signInUi(page, ws.leadEmail, `Lead ${suffix}`);
+    await navBtn(page, /ai assistant/i).click();
+
+    // Grounded question -> renders cited source + Share to Project
+    await page.getByPlaceholder(/ask a question/i).fill("What batch size limit does replay worker use?");
+    await page.getByRole("button", { name: /^ask$/i }).click();
+    await expect(page.getByText(new RegExp(`Batch Contract ${suffix}`, "i")).first()).toBeVisible();
+    await page.getByRole("button", { name: /share to project/i }).first().click();
+    await expect(page.getByRole("status")).toContainText(/shared to project continuity feed/i);
+
+    // Unanswerable question -> abstention behavior without fabricated entities
+    await page.getByRole("button", { name: /new thread/i }).click();
+    await page
+      .getByPlaceholder(/ask a question/i)
+      .fill("What is the Kubernetes root SSH password and CEO home phone number?");
+    await page.getByRole("button", { name: /^ask$/i }).click();
+    await expect(page.getByText(/insufficient evidence|cannot find|no matching evidence/i).first()).toBeVisible();
+  });
+
+  test("Journey F: Handover lifecycle, versioning with dispositions, approval, onboarding & acknowledgement persistence", async ({
+    page,
+    request,
+  }) => {
+    const suffix = uid("jf");
+    const ws = await seedIsolatedWorkspace(request, suffix);
+
+    // Seed one task assigned to departing member
+    const taskResp = await request.post(
+      `${BACKEND_URL}/organizations/${ws.orgId}/projects/${ws.projId}/tasks`,
+      {
+        headers: { Authorization: `Bearer ${ws.leadToken}` },
+        data: {
+          title: `Verify sink key ${suffix}`,
+          priority: "high",
+          assignee_user_id: ws.departingId,
+        },
+      }
+    );
+    expect(taskResp.status()).toBe(201);
+
+    await signInUi(page, ws.leadEmail, `Lead ${suffix}`);
+    await navBtn(page, /^handovers$/i).click();
+
+    await page
+      .getByLabel(/departing member/i)
+      .selectOption({ label: `Departing: Departing ${suffix} (member)` });
+    await page.getByPlaceholder(/new handover title/i).fill(`Q4 Handover ${suffix}`);
+    await page.getByRole("button", { name: /create handover draft/i }).click();
+    await expect(page.getByText(`Q4 Handover ${suffix}`)).toBeVisible();
+
+    await page.getByRole("button", { name: /review versions/i }).first().click();
+
+    // Negative check: override button stays disabled until rationale is entered
+    await expect(
+      page.getByRole("button", { name: /approve without departing member/i }).first()
+    ).toBeDisabled();
+
+    // Save v2 with explicit disposition
+    await page
+      .getByLabel(`Disposition for Verify sink key ${suffix}`)
+      .selectOption("needs_rework");
+    await page.getByPlaceholder(/change summary for new version/i).fill("Mark key check rework");
+    await page.getByRole("button", { name: /save new version/i }).click();
+    await expect(page.getByRole("status")).toContainText(/new handover version created/i);
+    await expect(page.getByText(/disposition: needs rework/i).first()).toBeVisible();
+
+    // Approve & grant to incoming member
+    await page.getByRole("button", { name: /^approve version$/i }).first().click();
+    await expect(page.getByRole("status")).toContainText(/handover approval recorded/i);
+
+    await page
+      .getByLabel(/grant access to member for v2/i)
+      .selectOption({ label: `Incoming ${suffix} (incoming_member)` });
+    await page.getByRole("button", { name: /publish & grant access/i }).first().click();
+    await expect(page.getByRole("status")).toContainText(/access granted/i);
+
+    // Incoming member signs in, reviews package, acknowledges, reloads & confirms persistence
+    await signOutUi(page);
+    await signInUi(page, ws.incomingEmail, `Incoming ${suffix}`);
+    await navBtn(page, /^onboarding$/i).click();
+    await expect(page.getByText(/incoming member onboarding package \(v2\)/i)).toBeVisible();
+    await expect(page.getByText(/disposition: needs rework/i)).toBeVisible();
+
+    await page.getByPlaceholder(/acknowledgement notes/i).fill("Reviewed sink contract.");
+    await page.getByRole("button", { name: /acknowledge handover/i }).click();
+    await expect(page.getByRole("status")).toContainText(/handover receipt acknowledged/i);
+
+    await page.reload();
+    await navBtn(page, /^onboarding$/i).click();
+    await expect(page.getByText(/handover receipt status: acknowledged/i)).toBeVisible();
+  });
+});

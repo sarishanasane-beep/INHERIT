@@ -11,7 +11,7 @@ from sqlalchemy.orm import Session
 
 from backend.app.core.config import Settings, get_settings
 from backend.app.core.logging import org_id_ctx
-from backend.app.db.session import clear_tenant_context, set_tenant_context
+from backend.app.db.session import clear_tenant_context, set_tenant_context, set_user_context
 from backend.app.models.tenancy import User
 from backend.app.security.auth import AuthError, build_auth_provider
 
@@ -83,6 +83,7 @@ def get_current_user(
         db.flush()
     if not user.is_active:
         raise AuthError("User account is inactive.")
+    set_user_context(db, user.id)
     return user
 
 
