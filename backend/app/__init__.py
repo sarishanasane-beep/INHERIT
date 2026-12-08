@@ -1,0 +1,1 @@
+"""INHERIT backend application package."""
