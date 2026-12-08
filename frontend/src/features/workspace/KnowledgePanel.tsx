@@ -349,7 +349,12 @@ export function KnowledgePanel({ token, baseProjectPath, onError, onNotice }: Pr
 
       {/* Sources Extraction Trigger */}
       <div className="space-y-2 rounded-xl border border-slate-200 bg-white p-4">
-        <h3 className="text-sm font-semibold text-slate-900">Source Registry ({sources.length})</h3>
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <h3 className="text-sm font-semibold text-slate-900">Source Registry ({sources.length})</h3>
+          <span className="text-[11px] text-amber-800">
+            AI extraction may send source text to your environment&apos;s configured AI provider when external inference is enabled.
+          </span>
+        </div>
         {sources.map((s) => (
           <div
             key={s.id}

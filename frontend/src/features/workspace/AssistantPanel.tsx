@@ -146,6 +146,9 @@ export function AssistantPanel({ token, baseProjectPath, onError, onNotice }: Pr
           <p className="text-xs text-slate-500">
             Private by default until explicitly shared. Grounded against project sources you are authorized to access.
           </p>
+          <p className="mt-1 text-[11px] text-amber-800">
+            External AI disclosure: When live AI inference is enabled for your environment, questions and authorized project excerpts may be processed by the configured external AI provider.
+          </p>
           <form onSubmit={handleSubmit} className="mt-3 flex gap-2">
             <input
               placeholder="Ask a question grounded in project evidence..."

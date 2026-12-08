@@ -37,6 +37,7 @@ class Settings(BaseSettings):
 
     ai_provider_mode: Literal["mock", "dev_bharatcode"] = "mock"
     allow_dev_ai_provider: bool = False
+    allow_staging_mock_ai: bool = False
     bharatcode_api_key: str = ""
     bharatcode_base_url: str = ""
     bharatcode_model: str = ""

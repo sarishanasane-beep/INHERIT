@@ -79,8 +79,12 @@ class S3ObjectStorageStub(ObjectStorage):
 
 
 def build_object_storage(settings: Settings | None = None) -> ObjectStorage:
-    """Return configured ObjectStorage implementation."""
+    """Return configured ObjectStorage implementation (fail closed in staging/production)."""
     cfg = settings or get_settings()
+    if cfg.inherit_env in {"staging", "production"} and cfg.storage_backend == "local":
+        raise RuntimeError(
+            "Local filesystem storage is forbidden in staging and production environments."
+        )
     if cfg.storage_backend == "s3_stub":
         return S3ObjectStorageStub()
     return LocalObjectStorage(cfg.local_storage_root)

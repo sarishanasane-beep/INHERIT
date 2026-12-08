@@ -11,6 +11,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 
 import backend.app.models  # noqa: F401
+from backend.app.ai.providers.factory import build_ai_provider
 from backend.app.api.v1.router import api_v1_router
 from backend.app.core.config import Settings, get_settings
 from backend.app.core.errors import (
@@ -23,6 +24,7 @@ from backend.app.core.errors import (
 from backend.app.core.logging import configure_logging, request_id_ctx
 from backend.app.db.base import Base
 from backend.app.db.session import create_db_engine, create_session_factory
+from backend.app.integrations.storage import build_object_storage
 from backend.app.security.auth import build_auth_provider
 
 
@@ -35,8 +37,14 @@ def create_app(
     cfg = settings or get_settings()
     logger = configure_logging(cfg.inherit_log_level)
 
-    # Fail closed at startup if staging/production is misconfigured with dev_jwt auth.
+    # Fail closed at startup on unsafe staging/production defaults.
     build_auth_provider(cfg)
+    build_object_storage(cfg)
+    build_ai_provider(cfg)
+    if cfg.inherit_env in {"staging", "production"} and cfg.database_url.startswith("sqlite"):
+        raise RuntimeError(
+            "SQLite database_url is forbidden in staging and production environments."
+        )
 
     engine = create_db_engine(cfg.database_url)
     if init_sqlite_schema and cfg.database_url.startswith("sqlite"):

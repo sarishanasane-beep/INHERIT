@@ -325,3 +325,64 @@ def test_oidc_staging_fail_closed_nbf_and_upload_size_limit(tmp_path: Path) -> N
     org_dir = storage_dir / org["id"]
     assert not org_dir.exists() or list(org_dir.glob("*")) == []
     _ = provider
+
+
+def test_staging_and_production_reject_silent_local_storage_sqlite_and_mock_ai() -> None:
+    """Staging and production must fail closed against local storage, SQLite, and silent mock AI."""
+    # 1. Local storage rejected in production
+    with pytest.raises(RuntimeError, match="Local filesystem storage is forbidden"):
+        create_app(
+            Settings(
+                inherit_env="production",
+                auth_provider_mode="oidc_jwks",
+                auth_jwks_url="https://idp.example.com/.well-known/jwks.json",
+                auth_issuer="https://idp.example.com/",
+                auth_audience="inherit-api",
+                storage_backend="local",
+                database_url="postgresql+psycopg://u:p@localhost:5432/db",
+            )
+        )
+
+    # 2. Silent mock AI rejected in production and staging without explicit opt-in
+    with pytest.raises(RuntimeError, match="MockAIProvider is forbidden in production"):
+        create_app(
+            Settings(
+                inherit_env="production",
+                auth_provider_mode="oidc_jwks",
+                auth_jwks_url="https://idp.example.com/.well-known/jwks.json",
+                auth_issuer="https://idp.example.com/",
+                auth_audience="inherit-api",
+                storage_backend="s3_stub",
+                ai_provider_mode="mock",
+                database_url="postgresql+psycopg://u:p@localhost:5432/db",
+            )
+        )
+    with pytest.raises(RuntimeError, match="cannot silently run in staging"):
+        create_app(
+            Settings(
+                inherit_env="staging",
+                auth_provider_mode="oidc_jwks",
+                auth_jwks_url="https://idp.example.com/.well-known/jwks.json",
+                auth_issuer="https://idp.example.com/",
+                auth_audience="inherit-api",
+                storage_backend="s3_stub",
+                ai_provider_mode="mock",
+                database_url="postgresql+psycopg://u:p@localhost:5432/db",
+            )
+        )
+
+    # 3. SQLite rejected in staging even when storage and mock opt-in are configured
+    with pytest.raises(RuntimeError, match="SQLite database_url is forbidden"):
+        create_app(
+            Settings(
+                inherit_env="staging",
+                auth_provider_mode="oidc_jwks",
+                auth_jwks_url="https://idp.example.com/.well-known/jwks.json",
+                auth_issuer="https://idp.example.com/",
+                auth_audience="inherit-api",
+                storage_backend="s3_stub",
+                ai_provider_mode="mock",
+                allow_staging_mock_ai=True,
+                database_url="sqlite:///./unused_staging.db",
+            )
+        )

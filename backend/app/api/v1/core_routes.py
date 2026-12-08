@@ -73,7 +73,10 @@ def readiness_check(
     except Exception:
         db_ok = False
 
-    if settings.ai_provider_mode == "mock":
+    if settings.ai_provider_mode == "mock" and (
+        settings.inherit_env in {"development", "test"}
+        or (settings.inherit_env == "staging" and settings.allow_staging_mock_ai)
+    ):
         ai_status = "mock_ready"
     elif (
         settings.inherit_env in {"development", "test"}
