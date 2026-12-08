@@ -13,6 +13,15 @@ export interface Organization {
   role: string | null;
 }
 
+export interface OrgMemberItem {
+  id: string;
+  organization_id: string;
+  user_id: string;
+  email: string;
+  display_name: string;
+  role: string;
+}
+
 export interface Project {
   id: string;
   organization_id: string;
@@ -26,6 +35,16 @@ export interface Project {
   role: string | null;
 }
 
+export interface ProjectMemberItem {
+  id: string;
+  organization_id: string;
+  project_id: string;
+  user_id: string;
+  email: string;
+  display_name: string;
+  role: string;
+}
+
 export interface TaskItem {
   id: string;
   organization_id: string;
@@ -36,8 +55,50 @@ export interface TaskItem {
   priority: "low" | "medium" | "high" | "urgent";
   assignee_user_id: string | null;
   creator_user_id: string;
+  due_date?: string | null;
   created_at: string;
   updated_at: string;
+}
+
+export interface TaskDependencyItem {
+  id: string;
+  task_id: string;
+  depends_on_task_id: string;
+  depends_on_title: string;
+  depends_on_status: string;
+}
+
+export interface TaskHistoryItem {
+  id: string;
+  task_id: string;
+  actor_user_id: string;
+  field_name: string;
+  old_value: string | null;
+  new_value: string | null;
+  created_at: string;
+}
+
+export interface DocumentItem {
+  id: string;
+  organization_id: string;
+  project_id: string;
+  title: string;
+  description: string;
+  document_type: string;
+  current_version: number;
+  mime_type: string;
+  file_size: number;
+  checksum: string;
+  processing_status: string;
+  created_at: string;
+}
+
+export interface DocumentVersionItem {
+  id: string;
+  version_number: number;
+  checksum: string;
+  file_size: number;
+  created_at: string;
 }
 
 export interface DecisionItem {
@@ -60,6 +121,7 @@ export interface OpenQuestionItem {
   description: string;
   status: "open" | "in_progress" | "resolved" | "closed";
   priority: string;
+  assigned_user_id?: string | null;
   resolution_summary: string | null;
   created_at: string;
 }
@@ -86,6 +148,75 @@ export interface SourceItem {
   origin: string;
   processing_status: string;
   content: string;
+  created_at?: string;
+}
+
+export interface CorrectionRequestItem {
+  id: string;
+  fact_id: string;
+  status: string;
+  reason: string;
+  original_claim_snapshot?: string;
+  suggested_correction: string;
+  resolution_notes?: string | null;
+  created_at: string;
+}
+
+export interface KnowledgeFactDetailItem extends KnowledgeFactItem {
+  sources: SourceItem[];
+  corrections: CorrectionRequestItem[];
+}
+
+export interface ConversationItem {
+  id: string;
+  organization_id: string;
+  project_id: string;
+  title: string;
+  visibility: string;
+  owner_user_id: string;
+  created_at: string;
+}
+
+export interface AssistantCitation {
+  record_id: string;
+  record_type: string;
+  title: string;
+}
+
+export interface MessageItem {
+  id: string;
+  conversation_id: string;
+  author_user_id: string | null;
+  role: string;
+  content: string;
+  citations: AssistantCitation[];
+  uncertainty_note?: string | null;
+  shared_to_project: boolean;
+  created_at: string;
+}
+
+export interface CodeComponentItem {
+  id: string;
+  name: string;
+  component_type: string;
+  repo_path: string;
+  description: string;
+  owner_user_id: string | null;
+  source_ref: string | null;
+}
+
+export interface CodeRelationshipItem {
+  id: string;
+  source_component_id: string;
+  target_component_id: string;
+  relationship_type: string;
+  evidence_source_id: string | null;
+}
+
+export interface CodeMapData {
+  components: CodeComponentItem[];
+  relationships: CodeRelationshipItem[];
+  limitations: string[];
 }
 
 export interface HandoverSummary {
@@ -95,6 +226,71 @@ export interface HandoverSummary {
   status: string;
   current_version_number: number;
   created_at: string;
+}
+
+export interface HandoverVersionItem {
+  id: string;
+  version_number: number;
+  status: string;
+  is_immutable: boolean;
+  change_summary: string;
+  content?: Record<string, unknown>;
+  sources?: string[];
+  items: Array<{
+    id: string;
+    task_id: string;
+    task_status_snapshot: string;
+    disposition: string;
+    rationale?: string;
+  }>;
+  approvals: Array<{
+    id: string;
+    approval_type: string;
+    approver_user_id?: string;
+    reason: string;
+    created_at?: string;
+  }>;
+}
+
+export interface HandoverGrantItem {
+  id: string;
+  handover_version_id: string;
+  grantee_user_id: string;
+  grantee_email: string;
+  grantee_display_name: string;
+  expires_at: string;
+  revoked_at: string | null;
+  created_at: string;
+}
+
+export interface OnboardingData {
+  handover_id: string;
+  title: string;
+  version_id: string;
+  version_number: number;
+  content: Record<string, unknown>;
+  task_dispositions: Array<{
+    task_id: string;
+    task_status_snapshot: string;
+    disposition: string;
+    rationale: string;
+  }>;
+  starter_plan: Array<{
+    day: string;
+    focus: string;
+  }>;
+  acknowledged: boolean;
+}
+
+export interface MemberKnowledgeCard {
+  id: string;
+  user_id: string;
+  responsibilities: string[];
+  owned_components: string[];
+  open_work: Array<{ task_id: string; title: string; status: string }>;
+  supporting_source_ids: string[];
+  dispute_notes: string | null;
+  note: string;
 }
 
 export interface NotificationItem {

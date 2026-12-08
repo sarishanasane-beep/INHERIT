@@ -10,7 +10,12 @@ from sqlalchemy.orm import Session
 
 from backend.app.ai.providers.factory import build_ai_provider
 from backend.app.ai.retrieval.keyword_search import search_project_knowledge
-from backend.app.api.deps import activate_tenant_context, get_current_user, get_db
+from backend.app.api.deps import (
+    TransactionalAPIRoute,
+    activate_tenant_context,
+    get_current_user,
+    get_db,
+)
 from backend.app.core.errors import ForbiddenError, NotFoundError, ValidationDomainError
 from backend.app.db.base import utc_now
 from backend.app.models.collaboration import Conversation, Message
@@ -61,7 +66,10 @@ from backend.app.services.knowledge_service import (
     resolve_fact_correction,
 )
 
-router = APIRouter(prefix="/organizations/{organization_id}/projects/{project_id}")
+router = APIRouter(
+    prefix="/organizations/{organization_id}/projects/{project_id}",
+    route_class=TransactionalAPIRoute,
+)
 
 
 @router.get("/knowledge/sources")
@@ -102,6 +110,8 @@ def list_sources(
 def list_knowledge_facts(
     organization_id: str,
     project_id: str,
+    validation_status: str | None = Query(default=None),
+    claim_type: str | None = Query(default=None),
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ) -> list[dict]:
@@ -109,14 +119,15 @@ def list_knowledge_facts(
         db, organization_id, project_id, current_user, allowed_roles=PROJECT_STANDARD_ROLES
     )
     activate_tenant_context(db, organization_id)
-    facts = db.scalars(
-        select(KnowledgeFact)
-        .where(
-            KnowledgeFact.organization_id == organization_id,
-            KnowledgeFact.project_id == project_id,
-        )
-        .order_by(KnowledgeFact.created_at.desc())
-    ).all()
+    stmt = select(KnowledgeFact).where(
+        KnowledgeFact.organization_id == organization_id,
+        KnowledgeFact.project_id == project_id,
+    )
+    if validation_status:
+        stmt = stmt.where(KnowledgeFact.validation_status == validation_status)
+    if claim_type:
+        stmt = stmt.where(KnowledgeFact.claim_type == claim_type)
+    facts = db.scalars(stmt.order_by(KnowledgeFact.created_at.desc())).all()
     return [
         {
             "id": f.id,
@@ -134,6 +145,81 @@ def list_knowledge_facts(
         }
         for f in facts
     ]
+
+
+@router.get("/knowledge/facts/{fact_id}")
+def get_knowledge_fact_detail(
+    organization_id: str,
+    project_id: str,
+    fact_id: str,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> dict:
+    require_project_member(
+        db, organization_id, project_id, current_user, allowed_roles=PROJECT_STANDARD_ROLES
+    )
+    activate_tenant_context(db, organization_id)
+    fact = get_scoped_or_404(
+        db, KnowledgeFact, fact_id, organization_id, project_id, "Knowledge fact not found."
+    )
+    source_ids: list[str] = json.loads(fact.source_ids_json or "[]")
+    sources = []
+    if source_ids:
+        src_rows = db.scalars(
+            select(SourceRecordModel).where(
+                SourceRecordModel.organization_id == organization_id,
+                SourceRecordModel.project_id == project_id,
+                SourceRecordModel.id.in_(source_ids),
+            )
+        ).all()
+        sources = [
+            {
+                "id": s.id,
+                "source_type": s.source_type,
+                "title": s.title,
+                "version": s.version,
+                "origin": s.origin,
+                "processing_status": s.processing_status,
+                "content": s.content,
+                "created_at": s.created_at,
+            }
+            for s in src_rows
+        ]
+    corrections = db.scalars(
+        select(CorrectionRequest)
+        .where(
+            CorrectionRequest.organization_id == organization_id,
+            CorrectionRequest.project_id == project_id,
+            CorrectionRequest.fact_id == fact.id,
+        )
+        .order_by(CorrectionRequest.created_at.desc())
+    ).all()
+    return {
+        "id": fact.id,
+        "record_kind": fact.record_kind,
+        "claim_type": fact.claim_type,
+        "claim_text": fact.claim_text,
+        "origin": fact.origin,
+        "validation_status": fact.validation_status,
+        "review_status": fact.review_status,
+        "source_ids": source_ids,
+        "supporting_text": fact.supporting_text,
+        "semantic_support_assessed": fact.semantic_support_assessed,
+        "superseded_by_id": fact.superseded_by_id,
+        "created_at": fact.created_at,
+        "sources": sources,
+        "corrections": [
+            {
+                "id": c.id,
+                "status": c.status,
+                "reason": c.reason,
+                "suggested_correction": c.suggested_correction,
+                "resolution_notes": c.resolution_notes,
+                "created_at": c.created_at,
+            }
+            for c in corrections
+        ],
+    }
 
 
 @router.post("/knowledge/extract", status_code=201)
@@ -279,6 +365,42 @@ def list_corrections(
             "created_at": r.created_at,
         }
         for r in rows
+    ]
+
+
+@router.get("/assistant/conversations")
+def list_private_assistant_conversations(
+    organization_id: str,
+    project_id: str,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> list[dict]:
+    """List only the current user's private AI conversations in this project."""
+    require_project_member(
+        db, organization_id, project_id, current_user, allowed_roles=PROJECT_WRITE_ROLES
+    )
+    activate_tenant_context(db, organization_id)
+    convos = db.scalars(
+        select(Conversation)
+        .where(
+            Conversation.organization_id == organization_id,
+            Conversation.project_id == project_id,
+            Conversation.visibility == "private_ai",
+            Conversation.owner_user_id == current_user.id,
+        )
+        .order_by(Conversation.created_at.desc())
+    ).all()
+    return [
+        {
+            "id": c.id,
+            "organization_id": c.organization_id,
+            "project_id": c.project_id,
+            "title": c.title,
+            "visibility": c.visibility,
+            "owner_user_id": c.owner_user_id,
+            "created_at": c.created_at,
+        }
+        for c in convos
     ]
 
 
@@ -620,6 +742,44 @@ def publish_handover_and_grant_access(
         "grantee_user_id": grant.grantee_user_id,
         "expires_at": grant.expires_at,
     }
+
+
+@router.get("/handovers/{handover_id}/grants")
+def list_handover_grants(
+    organization_id: str,
+    project_id: str,
+    handover_id: str,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> list[dict]:
+    require_project_member(
+        db, organization_id, project_id, current_user, allowed_roles=PROJECT_ADMIN_ROLES
+    )
+    activate_tenant_context(db, organization_id)
+    get_scoped_or_404(db, Handover, handover_id, organization_id, project_id, "Handover not found.")
+    rows = db.execute(
+        select(HandoverAccessGrant, User)
+        .join(User, User.id == HandoverAccessGrant.grantee_user_id)
+        .where(
+            HandoverAccessGrant.organization_id == organization_id,
+            HandoverAccessGrant.project_id == project_id,
+            HandoverAccessGrant.handover_id == handover_id,
+        )
+        .order_by(HandoverAccessGrant.created_at.desc())
+    ).all()
+    return [
+        {
+            "id": g.id,
+            "handover_version_id": g.handover_version_id,
+            "grantee_user_id": g.grantee_user_id,
+            "grantee_email": u.email,
+            "grantee_display_name": u.display_name,
+            "expires_at": g.expires_at,
+            "revoked_at": g.revoked_at,
+            "created_at": g.created_at,
+        }
+        for g, u in rows
+    ]
 
 
 @router.post("/handovers/{handover_id}/grants/{grant_id}/revoke")

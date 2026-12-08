@@ -38,6 +38,9 @@ Thumbs.db
 # Frontend dependencies and build artifacts
 node_modules/
 frontend/dist/
+frontend/playwright-report/
+frontend/test-results/
+.e2e_tmp/
 
 # Local logs and temporary generated outputs
 logs/

@@ -191,4 +191,131 @@ describe("INHERIT Frontend", () => {
     fireEvent.click(screen.getByRole("button", { name: /^approve version$/i }));
     expect(await screen.findByRole("alert")).toHaveTextContent(/insufficient permissions/i);
   });
+
+  it("supports documents, knowledge evidence detail, team cards, and onboarding tabs", async () => {
+    sessionStorage.setItem("inherit_dev_token", "tok-admin");
+    sessionStorage.setItem(
+      "inherit_dev_user",
+      JSON.stringify({ id: "u-1", email: "lead@inherit.local", display_name: "Lead" })
+    );
+
+    let ackCalled = false;
+    const fetchMock = vi.fn((url: string, init?: RequestInit) => {
+      if (url.endsWith("/organizations")) {
+        return mockJsonResponse([
+          { id: "org-1", name: "PulseBridge", slug: "pulsebridge", owner_user_id: "u-1", ai_daily_token_limit: 100000, role: "org_owner" },
+        ]);
+      }
+      if (url.endsWith("/organizations/org-1/projects")) {
+        return mockJsonResponse([
+          { id: "proj-1", organization_id: "org-1", name: "Telemetry", slug: "telemetry", description: "Desc", goals: "Zero drops", tech_stack: "FastAPI", status: "active", repository_url: null, role: "project_owner" },
+        ]);
+      }
+      if (url.endsWith("/documents") && (!init?.method || init.method === "GET")) {
+        return mockJsonResponse([
+          {
+            id: "doc-1",
+            organization_id: "org-1",
+            project_id: "proj-1",
+            title: "Replay Runbook",
+            description: "",
+            document_type: "technical_doc",
+            current_version: 2,
+            mime_type: "text/markdown",
+            file_size: 128,
+            checksum: "abc123",
+            processing_status: "processed",
+            created_at: "2026-12-09T00:00:00Z",
+          },
+        ]);
+      }
+      if (url.includes("/knowledge/facts?") || url.endsWith("/knowledge/facts")) {
+        return mockJsonResponse([
+          {
+            id: "fact-1",
+            record_kind: "extracted",
+            claim_type: "system_behavior",
+            claim_text: "Replay worker uses 30s batch timeout.",
+            origin: "ai_extracted",
+            validation_status: "source_verified",
+            review_status: "verified_by_member",
+            source_ids: ["src-1"],
+            supporting_text: "batch timeout 30 seconds",
+            semantic_support_assessed: true,
+            superseded_by_id: null,
+          },
+        ]);
+      }
+      if (url.endsWith("/knowledge/facts/fact-1")) {
+        return mockJsonResponse({
+          id: "fact-1",
+          record_kind: "extracted",
+          claim_type: "system_behavior",
+          claim_text: "Replay worker uses 30s batch timeout.",
+          origin: "ai_extracted",
+          validation_status: "source_verified",
+          review_status: "verified_by_member",
+          source_ids: ["src-1"],
+          supporting_text: "batch timeout 30 seconds",
+          semantic_support_assessed: true,
+          superseded_by_id: null,
+          sources: [
+            {
+              id: "src-1",
+              source_type: "technical_doc",
+              title: "Replay Runbook",
+              version: "2",
+              origin: "observed_in_record",
+              processing_status: "ready",
+              content: "Dead-letter replay worker uses batch timeout 30 seconds.",
+            },
+          ],
+          corrections: [],
+        });
+      }
+      if (url.endsWith("/handovers") && (!init?.method || init.method === "GET")) {
+        return mockJsonResponse([
+          { id: "ho-1", title: "Q4 Handover", departing_user_id: "u-2", status: "published", current_version_number: 1, created_at: "2026-12-09T00:00:00Z" },
+        ]);
+      }
+      if (url.endsWith("/handovers/ho-1/onboarding")) {
+        return mockJsonResponse({
+          handover_id: "ho-1",
+          title: "Q4 Handover",
+          version_id: "hv-1",
+          version_number: 1,
+          content: { summary: "Check replay sink." },
+          task_dispositions: [{ task_id: "t-1", task_status_snapshot: "in_progress", disposition: "needs_rework", rationale: "Verify key" }],
+          starter_plan: [{ day: "Day 1", focus: "Review summary." }],
+          acknowledged: ackCalled,
+        });
+      }
+      if (url.endsWith("/handovers/ho-1/acknowledge")) {
+        ackCalled = true;
+        return mockJsonResponse({ id: "ack-1" }, 201);
+      }
+      return mockJsonResponse([]);
+    });
+
+    vi.stubGlobal("fetch", fetchMock);
+    render(<App />);
+
+    expect(await screen.findByText("Telemetry")).toBeInTheDocument();
+
+    // Documents list
+    fireEvent.click(screen.getByRole("button", { name: /^documents$/i }));
+    expect(await screen.findByText("Replay Runbook")).toBeInTheDocument();
+
+    // Knowledge fact detail
+    fireEvent.click(screen.getByRole("button", { name: /^knowledge$/i }));
+    expect(await screen.findByText(/replay worker uses 30s batch timeout/i)).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: /inspect evidence/i }));
+    expect(await screen.findByText(/dead-letter replay worker uses batch timeout 30 seconds/i)).toBeInTheDocument();
+
+    // Onboarding acknowledge
+    fireEvent.click(screen.getByRole("button", { name: /^onboarding$/i }));
+    expect(await screen.findByText(/incoming member onboarding package/i)).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: /acknowledge handover/i }));
+    expect(await screen.findByRole("status")).toHaveTextContent(/acknowledged/i);
+  });
 });

@@ -10,6 +10,7 @@ from sqlalchemy import func, select, text
 from sqlalchemy.orm import Session
 
 from backend.app.api.deps import (
+    TransactionalAPIRoute,
     activate_tenant_context,
     get_app_settings,
     get_current_user,
@@ -26,6 +27,7 @@ from backend.app.models.tenancy import (
     ProjectMember,
     User,
 )
+from backend.app.repositories.tenant import get_scoped_or_404
 from backend.app.schemas.api import (
     DevLoginRequest,
     DevLoginResponse,
@@ -37,6 +39,7 @@ from backend.app.schemas.api import (
     ProjectMemberAdd,
     ProjectMemberOut,
     ProjectOut,
+    ProjectUpdate,
     UserOut,
 )
 from backend.app.security.auth import DevJwtAuthProvider, build_auth_provider
@@ -48,7 +51,7 @@ from backend.app.security.rbac import (
 )
 from backend.app.services.audit import create_notification, record_audit_log
 
-router = APIRouter()
+router = APIRouter(route_class=TransactionalAPIRoute)
 
 
 @router.get("/health")
@@ -389,6 +392,61 @@ def list_my_projects(
         )
         for p, role in rows
     ]
+
+
+@router.patch(
+    "/organizations/{organization_id}/projects/{project_id}",
+    response_model=ProjectOut,
+)
+def update_project(
+    organization_id: str,
+    project_id: str,
+    payload: ProjectUpdate,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> ProjectOut:
+    membership = require_project_member(
+        db,
+        organization_id,
+        project_id,
+        current_user,
+        allowed_roles=PROJECT_ADMIN_ROLES,
+    )
+    activate_tenant_context(db, organization_id)
+
+    project = get_scoped_or_404(db, Project, project_id, organization_id, detail="Project not found.")
+    changed_fields: list[str] = []
+    for field_name in ("name", "description", "goals", "tech_stack", "status"):
+        val = getattr(payload, field_name)
+        if val is not None:
+            cleaned = val.strip() if field_name == "name" else val
+            if getattr(project, field_name) != cleaned:
+                setattr(project, field_name, cleaned)
+                changed_fields.append(field_name)
+
+    if changed_fields:
+        record_audit_log(
+            db,
+            organization_id,
+            current_user.id,
+            "project.updated",
+            "project",
+            project.id,
+            project_id=project.id,
+            metadata={"changed_fields": changed_fields},
+        )
+    return ProjectOut(
+        id=project.id,
+        organization_id=project.organization_id,
+        name=project.name,
+        slug=project.slug,
+        description=project.description,
+        goals=project.goals,
+        tech_stack=project.tech_stack,
+        status=project.status,
+        repository_url=project.repository_url,
+        role=membership.role,
+    )
 
 
 @router.get(

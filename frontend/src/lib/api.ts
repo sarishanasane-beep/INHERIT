@@ -1,3 +1,5 @@
+import type { QueryClient } from "@tanstack/react-query";
+
 const API_BASE = import.meta.env.VITE_API_BASE_URL || "/api/v1";
 
 export class ApiClientError extends Error {
@@ -48,4 +50,36 @@ export async function apiRequest<T>(
   }
 
   return (await resp.json()) as T;
+}
+
+export async function downloadAuthorizedBlob(
+  path: string,
+  token: string | null,
+  filename: string
+): Promise<void> {
+  const reqHeaders = new Headers();
+  if (token) {
+    reqHeaders.set("Authorization", `Bearer ${token}`);
+  }
+  const resp = await fetch(`${API_BASE}${path}`, { headers: reqHeaders });
+  if (!resp.ok) {
+    if (resp.status === 401 && typeof window !== "undefined") {
+      window.dispatchEvent(new Event("inherit:unauthorized"));
+    }
+    throw new ApiClientError(resp.status, "download_error", `Download failed (${resp.status})`);
+  }
+  const blob = await resp.blob();
+  const url = URL.createObjectURL(blob);
+  const link = document.createElement("a");
+  link.href = url;
+  link.download = filename;
+  document.body.appendChild(link);
+  link.click();
+  link.remove();
+  URL.revokeObjectURL(url);
+}
+
+export async function refreshQuery(qc: QueryClient, queryKey: readonly unknown[]): Promise<void> {
+  await qc.cancelQueries({ queryKey });
+  await qc.invalidateQueries({ queryKey });
 }

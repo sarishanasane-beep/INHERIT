@@ -38,12 +38,12 @@ def test_offline_postgresql_migration_sql_contains_rls_and_fks() -> None:
         check=False,
     )
     # Note: alembic.ini sqlalchemy.url may be blank; env.py reads -x or settings.
-    if proc.returncode == 0:
-        sql = proc.stdout
-        assert "ENABLE ROW LEVEL SECURITY" in sql
-        assert "FORCE ROW LEVEL SECURITY" in sql
-        assert "fk_integration_connections_org_project" in sql
-        assert "current_setting('app.current_organization_id', true)" in sql
+    assert proc.returncode == 0, proc.stderr
+    sql = proc.stdout
+    assert "ENABLE ROW LEVEL SECURITY" in sql
+    assert "FORCE ROW LEVEL SECURITY" in sql
+    assert "fk_integration_connections_org_project" in sql
+    assert "current_setting('app.current_organization_id', true)" in sql
 
 
 @pytest.mark.skipif(
@@ -87,6 +87,19 @@ def test_live_postgresql_rls_non_superuser_isolation() -> None:
         ).one()
         assert role_row[0] is False
         assert role_row[1] is False
+
+        # Verify critical tenant tables have ENABLE and FORCE ROW LEVEL SECURITY set
+        rls_tables = conn.execute(
+            text(
+                "SELECT relname, relrowsecurity, relforcerowsecurity FROM pg_class "
+                "WHERE relnamespace = 'public'::regnamespace "
+                "AND relname IN ('projects', 'tasks', 'documents', 'knowledge_facts', 'handovers')"
+            )
+        ).all()
+        assert len(rls_tables) == 5
+        for relname, relrowsecurity, relforcerowsecurity in rls_tables:
+            assert relrowsecurity is True, f"RLS not enabled on {relname}"
+            assert relforcerowsecurity is True, f"FORCE RLS not enabled on {relname}"
 
     # Construct non-privileged connection URL
     from urllib.parse import urlparse, urlunparse

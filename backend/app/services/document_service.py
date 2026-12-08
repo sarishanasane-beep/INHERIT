@@ -158,3 +158,58 @@ def list_document_versions(
             .order_by(DocumentVersion.version_number.desc())
         ).all()
     )
+
+
+def delete_project_document(
+    db: Session,
+    storage: ObjectStorage,
+    organization_id: str,
+    project_id: str,
+    user_id: str,
+    document_id: str,
+) -> dict[str, str]:
+    """Delete a logical document, its versions, and stored object bytes while preserving audit logs."""
+    doc = get_scoped_or_404(
+        db, Document, document_id, organization_id, project_id, "Document not found."
+    )
+    versions = list(
+        db.scalars(
+            select(DocumentVersion).where(
+                DocumentVersion.organization_id == organization_id,
+                DocumentVersion.project_id == project_id,
+                DocumentVersion.document_id == doc.id,
+            )
+        ).all()
+    )
+    storage_keys = {doc.storage_key} | {v.storage_key for v in versions}
+    doc_title = doc.title
+
+    for source in db.scalars(
+        select(SourceRecordModel).where(
+            SourceRecordModel.organization_id == organization_id,
+            SourceRecordModel.project_id == project_id,
+            SourceRecordModel.external_ref == doc.id,
+        )
+    ).all():
+        source.processing_status = "source_document_deleted"
+
+    for v in versions:
+        db.delete(v)
+    db.flush()
+    db.delete(doc)
+    db.flush()
+
+    record_audit_log(
+        db,
+        organization_id,
+        user_id,
+        "document.deleted",
+        "document",
+        document_id,
+        project_id=project_id,
+        metadata={"title": doc_title, "versions_removed": len(versions)},
+    )
+    for key in storage_keys:
+        if key:
+            storage.delete_bytes(organization_id, key)
+    return {"status": "deleted", "document_id": document_id}

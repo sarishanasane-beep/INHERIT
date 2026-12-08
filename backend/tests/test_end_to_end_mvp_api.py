@@ -383,3 +383,203 @@ def test_github_url_ssrf_validation() -> None:
     ):
         with pytest.raises(ValidationDomainError):
             validate_public_github_url(unsafe)
+
+
+def test_extended_workflow_endpoints_and_seed_idempotency(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify completed workflow CRUD/detail endpoints and idempotent demo seed."""
+    app, client = _make_app_and_client(tmp_path)
+    h_owner, owner_id = _login(client, "owner2@example.com", "Owner")
+    h_member, member_id = _login(client, "dev2@example.com", "Member")
+    h_viewer, viewer_id = _login(client, "viewer2@example.com", "Viewer")
+
+    org = client.post(
+        "/api/v1/organizations", json={"name": "Beta Org", "slug": "beta-org"}, headers=h_owner
+    ).json()
+    org_id = org["id"]
+    for email in ("dev2@example.com", "viewer2@example.com"):
+        client.post(
+            f"/api/v1/organizations/{org_id}/members",
+            json={"email": email, "role": "org_member"},
+            headers=h_owner,
+        )
+
+    proj = client.post(
+        f"/api/v1/organizations/{org_id}/projects",
+        json={"name": "Gateway", "slug": "gateway"},
+        headers=h_owner,
+    ).json()
+    proj_id = proj["id"]
+    client.post(
+        f"/api/v1/organizations/{org_id}/projects/{proj_id}/members",
+        json={"user_id": member_id, "role": "member"},
+        headers=h_owner,
+    )
+    client.post(
+        f"/api/v1/organizations/{org_id}/projects/{proj_id}/members",
+        json={"user_id": viewer_id, "role": "viewer"},
+        headers=h_owner,
+    )
+
+    # PATCH project
+    assert (
+        client.patch(
+            f"/api/v1/organizations/{org_id}/projects/{proj_id}",
+            json={"status": "active"},
+            headers=h_viewer,
+        ).status_code
+        == 403
+    )
+    patched_proj = client.patch(
+        f"/api/v1/organizations/{org_id}/projects/{proj_id}",
+        json={"name": "Gateway v2", "goals": "99.9% uptime", "status": "active"},
+        headers=h_owner,
+    )
+    assert patched_proj.status_code == 200
+    assert patched_proj.json()["name"] == "Gateway v2"
+    assert patched_proj.json()["status"] == "active"
+
+    # Task due_date + dependencies GET
+    t1 = client.post(
+        f"/api/v1/organizations/{org_id}/projects/{proj_id}/tasks",
+        json={"title": "Upstream contract", "priority": "medium"},
+        headers=h_owner,
+    ).json()
+    t2 = client.post(
+        f"/api/v1/organizations/{org_id}/projects/{proj_id}/tasks",
+        json={
+            "title": "Consumer worker",
+            "priority": "high",
+            "due_date": "2027-01-15T12:00:00Z",
+        },
+        headers=h_member,
+    ).json()
+    assert t2["due_date"] is not None
+    dep_add = client.post(
+        f"/api/v1/organizations/{org_id}/projects/{proj_id}/tasks/{t2['id']}/dependencies",
+        json={"depends_on_task_id": t1["id"]},
+        headers=h_member,
+    )
+    assert dep_add.status_code == 201
+    deps = client.get(
+        f"/api/v1/organizations/{org_id}/projects/{proj_id}/tasks/{t2['id']}/dependencies",
+        headers=h_viewer,
+    )
+    assert deps.status_code == 200
+    assert len(deps.json()) == 1
+    assert deps.json()[0]["depends_on_task_id"] == t1["id"]
+
+    # PATCH decision
+    dec = client.post(
+        f"/api/v1/organizations/{org_id}/projects/{proj_id}/decisions",
+        json={
+            "title": "ADR-2",
+            "context": "Need queue retry limit.",
+            "problem": "Unbounded retries.",
+            "chosen_solution": "Cap at 3 retries.",
+            "rationale": "Avoid poison loop.",
+            "status": "proposed",
+        },
+        headers=h_member,
+    ).json()
+    dec_patch = client.patch(
+        f"/api/v1/organizations/{org_id}/projects/{proj_id}/decisions/{dec['id']}",
+        json={"status": "accepted", "rationale": "Verified in load test."},
+        headers=h_owner,
+    )
+    assert dec_patch.status_code == 200
+    assert dec_patch.json()["status"] == "accepted"
+
+    # PATCH code component
+    comp = client.post(
+        f"/api/v1/organizations/{org_id}/projects/{proj_id}/code-map/components",
+        json={"name": "Worker", "component_type": "worker", "repo_path": "worker/main.py"},
+        headers=h_member,
+    ).json()
+    comp_patch = client.patch(
+        f"/api/v1/organizations/{org_id}/projects/{proj_id}/code-map/components/{comp['id']}",
+        json={"owner_user_id": member_id, "description": "Handles queue retries."},
+        headers=h_owner,
+    )
+    assert comp_patch.status_code == 200
+    assert comp_patch.json()["owner_user_id"] == member_id
+
+    # Document upload + delete
+    doc = client.post(
+        f"/api/v1/organizations/{org_id}/projects/{proj_id}/documents",
+        files={"file": ("runbook.md", b"Retry cap is 3 attempts before DLQ.", "text/markdown")},
+        data={"title": "Retry Runbook"},
+        headers=h_member,
+    ).json()
+    sources = client.get(
+        f"/api/v1/organizations/{org_id}/projects/{proj_id}/knowledge/sources",
+        headers=h_owner,
+    ).json()
+    src_id = sources[-1]["id"] if "Retry Runbook" in sources[-1]["title"] else sources[0]["id"]
+    facts = client.post(
+        f"/api/v1/organizations/{org_id}/projects/{proj_id}/knowledge/extract",
+        json={"source_id": src_id},
+        headers=h_owner,
+    ).json()
+    fact_id = facts[0]["id"]
+
+    filtered_facts = client.get(
+        f"/api/v1/organizations/{org_id}/projects/{proj_id}/knowledge/facts",
+        params={"validation_status": "verified_against_source"},
+        headers=h_owner,
+    )
+    assert filtered_facts.status_code == 200
+    assert any(f["id"] == fact_id for f in filtered_facts.json())
+
+    fact_detail = client.get(
+        f"/api/v1/organizations/{org_id}/projects/{proj_id}/knowledge/facts/{fact_id}",
+        headers=h_owner,
+    )
+    assert fact_detail.status_code == 200
+    assert len(fact_detail.json()["sources"]) >= 1
+
+    # Private assistant conversations isolation
+    ask = client.post(
+        f"/api/v1/organizations/{org_id}/projects/{proj_id}/assistant/ask",
+        json={"question": "What is the retry cap?"},
+        headers=h_member,
+    )
+    assert ask.status_code == 201
+    member_convos = client.get(
+        f"/api/v1/organizations/{org_id}/projects/{proj_id}/assistant/conversations",
+        headers=h_member,
+    ).json()
+    owner_convos = client.get(
+        f"/api/v1/organizations/{org_id}/projects/{proj_id}/assistant/conversations",
+        headers=h_owner,
+    ).json()
+    assert len(member_convos) == 1
+    assert len(owner_convos) == 0
+
+    # Delete document cleanly
+    del_resp = client.delete(
+        f"/api/v1/organizations/{org_id}/projects/{proj_id}/documents/{doc['id']}",
+        headers=h_owner,
+    )
+    assert del_resp.status_code == 200
+    assert (
+        client.get(
+            f"/api/v1/organizations/{org_id}/projects/{proj_id}/documents/{doc['id']}/download",
+            headers=h_owner,
+        ).status_code
+        == 404
+    )
+
+    # Seed idempotency check in isolated temp DB
+    seed_db = tmp_path / "seed_test.db"
+    seed_storage = tmp_path / "seed_storage"
+    monkeypatch.setenv("DATABASE_URL", f"sqlite:///{seed_db.as_posix()}")
+    monkeypatch.setenv("LOCAL_STORAGE_ROOT", seed_storage.as_posix())
+    from backend.app.core.config import get_settings
+    from scripts.seed_dev_db import seed_local_db
+
+    get_settings.cache_clear()
+    try:
+        seed_local_db()
+        seed_local_db()
+    finally:
+        get_settings.cache_clear()

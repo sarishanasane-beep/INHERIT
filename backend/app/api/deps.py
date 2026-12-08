@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Generator
 
 from fastapi import Depends, Header, Request
+from fastapi.routing import APIRoute
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
@@ -15,19 +16,39 @@ from backend.app.models.tenancy import User
 from backend.app.security.auth import AuthError, build_auth_provider
 
 
+class TransactionalAPIRoute(APIRoute):
+    """Commit active DB transactions BEFORE HTTP response bytes are flushed to clients."""
+
+    def get_route_handler(self):
+        original_route_handler = super().get_route_handler()
+
+        async def custom_route_handler(request: Request):
+            response = await original_route_handler(request)
+            db: Session | None = getattr(request.state, "_inherit_db", None)
+            if db is not None and db.is_active:
+                clear_tenant_context(db)
+                db.commit()
+            return response
+
+        return custom_route_handler
+
+
 def get_db(request: Request) -> Generator[Session, None, None]:
     """Yield a transactional SQLAlchemy session."""
     session_factory = request.app.state.session_factory
     db: Session = session_factory()
+    request.state._inherit_db = db
     try:
         yield db
-        db.commit()
+        if db.is_active:
+            db.commit()
     except Exception:
         db.rollback()
         raise
     finally:
         clear_tenant_context(db)
         org_id_ctx.set(None)
+        request.state._inherit_db = None
         db.close()
 
 

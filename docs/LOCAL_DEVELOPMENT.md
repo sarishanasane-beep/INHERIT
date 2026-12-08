@@ -38,11 +38,19 @@ cd D:\Projects\INHERIT
 $env:TEST_DATABASE_URL="postgresql+psycopg://postgres:postgres@localhost:5432/inherit_test"
 .\.venv\Scripts\python.exe -m pytest backend/tests/test_postgresql_rls.py -v
 
-# Frontend tests & production build
+# Frontend tests, production build & Playwright browser E2E suite
 cd D:\Projects\INHERIT\frontend
 npm test
 npm run build
+npx playwright test --reporter=list
+
+# Local benchmark & SQLite backup/restore verification
+cd D:\Projects\INHERIT
+.\.venv\Scripts\python.exe scripts/benchmark_local.py
+.\.venv\Scripts\python.exe scripts/verify_local_backup_restore.py
 ```
+
+See [DEMO_ENVIRONMENT.md](file:///D:/Projects/INHERIT/docs/DEMO_ENVIRONMENT.md) for the guided 3-persona continuity walkthrough (`lead@inherit.local`, `departing@inherit.local`, `incoming@inherit.local`).
 
 ## 4. Troubleshooting
 - **Dev login returns 403:** Ensure `INHERIT_ENV=development` and `AUTH_PROVIDER_MODE=dev_jwt` in `.env` (dev login is intentionally disabled in `staging`/`production`).

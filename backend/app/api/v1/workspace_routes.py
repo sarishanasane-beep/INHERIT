@@ -8,7 +8,14 @@ from fastapi import APIRouter, Depends, File, Form, Query, Response, UploadFile
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from backend.app.api.deps import activate_tenant_context, get_current_user, get_db
+from backend.app.api.deps import (
+    TransactionalAPIRoute,
+    activate_tenant_context,
+    get_app_settings,
+    get_current_user,
+    get_db,
+)
+from backend.app.core.config import Settings
 from backend.app.core.errors import ConflictError, ForbiddenError, NotFoundError
 from backend.app.integrations.github_public import fetch_public_github_metadata
 from backend.app.integrations.storage import build_object_storage
@@ -32,11 +39,13 @@ from backend.app.models.tenancy import OrganizationMember, Project, User
 from backend.app.repositories.tenant import get_scoped_or_404
 from backend.app.schemas.api import (
     CodeComponentCreate,
+    CodeComponentUpdate,
     CodeRelationshipCreate,
     ConversationCreate,
     ConversationOut,
     DecisionCreate,
     DecisionOut,
+    DecisionUpdate,
     DocumentOut,
     MessageCreate,
     MessageOut,
@@ -59,12 +68,16 @@ from backend.app.security.rbac import (
 from backend.app.security.url_safety import validate_public_github_url
 from backend.app.services.audit import create_notification, record_audit_log
 from backend.app.services.document_service import (
+    delete_project_document,
     download_project_document,
     list_document_versions,
     upload_project_document,
 )
 
-router = APIRouter(prefix="/organizations/{organization_id}/projects/{project_id}")
+router = APIRouter(
+    prefix="/organizations/{organization_id}/projects/{project_id}",
+    route_class=TransactionalAPIRoute,
+)
 
 
 def _verify_org_user_reference(
@@ -165,6 +178,7 @@ def create_task(
         priority=payload.priority,
         assignee_user_id=payload.assignee_user_id,
         creator_user_id=current_user.id,
+        due_date=payload.due_date,
     )
     db.add(task)
     db.flush()
@@ -213,6 +227,7 @@ def create_task(
         priority=task.priority,
         assignee_user_id=task.assignee_user_id,
         creator_user_id=task.creator_user_id,
+        due_date=task.due_date,
         created_at=task.created_at,
         updated_at=task.updated_at,
     )
@@ -248,6 +263,7 @@ def list_tasks(
             priority=t.priority,
             assignee_user_id=t.assignee_user_id,
             creator_user_id=t.creator_user_id,
+            due_date=t.due_date,
             created_at=t.created_at,
             updated_at=t.updated_at,
         )
@@ -301,6 +317,7 @@ def update_task(
         priority=task.priority,
         assignee_user_id=task.assignee_user_id,
         creator_user_id=task.creator_user_id,
+        due_date=task.due_date,
         created_at=task.created_at,
         updated_at=task.updated_at,
     )
@@ -371,6 +388,55 @@ def add_task_dependency(
     db.add(dep)
     db.flush()
     return {"id": dep.id, "task_id": task_id, "depends_on_task_id": payload.depends_on_task_id}
+
+
+@router.get("/tasks/{task_id}/dependencies")
+def list_task_dependencies(
+    organization_id: str,
+    project_id: str,
+    task_id: str,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> list[dict[str, str]]:
+    require_project_member(
+        db, organization_id, project_id, current_user, allowed_roles=PROJECT_STANDARD_ROLES
+    )
+    activate_tenant_context(db, organization_id)
+    get_scoped_or_404(db, Task, task_id, organization_id, project_id, "Task not found.")
+    deps = db.scalars(
+        select(TaskDependency).where(
+            TaskDependency.organization_id == organization_id,
+            TaskDependency.project_id == project_id,
+            TaskDependency.task_id == task_id,
+        )
+    ).all()
+    if not deps:
+        return []
+    target_ids = {d.depends_on_task_id for d in deps}
+    target_tasks = {
+        t.id: t
+        for t in db.scalars(
+            select(Task).where(
+                Task.organization_id == organization_id,
+                Task.project_id == project_id,
+                Task.id.in_(target_ids),
+            )
+        ).all()
+    }
+    return [
+        {
+            "id": d.id,
+            "task_id": d.task_id,
+            "depends_on_task_id": d.depends_on_task_id,
+            "depends_on_title": target_tasks[d.depends_on_task_id].title
+            if d.depends_on_task_id in target_tasks
+            else d.depends_on_task_id,
+            "depends_on_status": target_tasks[d.depends_on_task_id].status
+            if d.depends_on_task_id in target_tasks
+            else "unknown",
+        }
+        for d in deps
+    ]
 
 
 @router.post("/conversations", response_model=ConversationOut, status_code=201)
@@ -544,6 +610,7 @@ async def upload_document(
     existing_document_id: str | None = Form(default=None),
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
+    settings: Settings = Depends(get_app_settings),
 ) -> DocumentOut:
     require_project_member(
         db, organization_id, project_id, current_user, allowed_roles=PROJECT_WRITE_ROLES
@@ -551,7 +618,7 @@ async def upload_document(
     activate_tenant_context(db, organization_id)
 
     raw_bytes = await file.read()
-    storage = build_object_storage()
+    storage = build_object_storage(settings)
     doc, _, _ = upload_project_document(
         db=db,
         storage=storage,
@@ -650,13 +717,14 @@ def download_document(
     document_id: str,
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
+    settings: Settings = Depends(get_app_settings),
 ) -> Response:
     require_project_member(
         db, organization_id, project_id, current_user, allowed_roles=PROJECT_STANDARD_ROLES
     )
     activate_tenant_context(db, organization_id)
 
-    storage = build_object_storage()
+    storage = build_object_storage(settings)
     doc, data = download_project_document(db, storage, organization_id, project_id, document_id)
     return Response(
         content=data,
@@ -665,6 +733,30 @@ def download_document(
             "Content-Disposition": f'attachment; filename="{doc.id}"',
             "X-Content-Type-Options": "nosniff",
         },
+    )
+
+
+@router.delete("/documents/{document_id}")
+def delete_document(
+    organization_id: str,
+    project_id: str,
+    document_id: str,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+    settings: Settings = Depends(get_app_settings),
+) -> dict[str, str]:
+    require_project_member(
+        db, organization_id, project_id, current_user, allowed_roles=PROJECT_WRITE_ROLES
+    )
+    activate_tenant_context(db, organization_id)
+    storage = build_object_storage(settings)
+    return delete_project_document(
+        db=db,
+        storage=storage,
+        organization_id=organization_id,
+        project_id=project_id,
+        user_id=current_user.id,
+        document_id=document_id,
     )
 
 
@@ -769,6 +861,60 @@ def list_decisions(
         )
         for d in rows
     ]
+
+
+@router.patch("/decisions/{decision_id}", response_model=DecisionOut)
+def update_decision(
+    organization_id: str,
+    project_id: str,
+    decision_id: str,
+    payload: DecisionUpdate,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> DecisionOut:
+    require_project_member(
+        db, organization_id, project_id, current_user, allowed_roles=PROJECT_WRITE_ROLES
+    )
+    activate_tenant_context(db, organization_id)
+
+    decision = get_scoped_or_404(
+        db, TechnicalDecision, decision_id, organization_id, project_id, "Decision not found."
+    )
+    updates = payload.model_dump(exclude_unset=True)
+    changed_fields: list[str] = []
+    for field, val in updates.items():
+        cleaned = val.strip() if field == "title" and isinstance(val, str) else val
+        if getattr(decision, field) != cleaned:
+            setattr(decision, field, cleaned)
+            changed_fields.append(field)
+
+    if changed_fields:
+        record_audit_log(
+            db,
+            organization_id,
+            current_user.id,
+            "decision.updated",
+            "technical_decision",
+            decision.id,
+            project_id=project_id,
+            metadata={"changed_fields": changed_fields, "status": decision.status},
+        )
+    return DecisionOut(
+        id=decision.id,
+        organization_id=decision.organization_id,
+        project_id=decision.project_id,
+        title=decision.title,
+        context=decision.context,
+        problem=decision.problem,
+        alternatives=json.loads(decision.alternatives_json or "[]"),
+        chosen_solution=decision.chosen_solution,
+        rationale=decision.rationale,
+        consequences=decision.consequences,
+        status=decision.status,
+        author_user_id=decision.author_user_id,
+        supporting_source_ids=json.loads(decision.supporting_source_ids_json or "[]"),
+        created_at=decision.created_at,
+    )
 
 
 @router.post("/questions", response_model=QuestionOut, status_code=201)
@@ -912,6 +1058,41 @@ def create_code_component(
         source_ref="manual_registration",
     )
     db.add(comp)
+    db.flush()
+    return {
+        "id": comp.id,
+        "name": comp.name,
+        "component_type": comp.component_type,
+        "repo_path": comp.repo_path,
+        "description": comp.description,
+        "owner_user_id": comp.owner_user_id,
+        "source_ref": comp.source_ref,
+    }
+
+
+@router.patch("/code-map/components/{component_id}")
+def update_code_component(
+    organization_id: str,
+    project_id: str,
+    component_id: str,
+    payload: CodeComponentUpdate,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> dict:
+    require_project_member(
+        db, organization_id, project_id, current_user, allowed_roles=PROJECT_WRITE_ROLES
+    )
+    activate_tenant_context(db, organization_id)
+
+    comp = get_scoped_or_404(
+        db, CodeComponent, component_id, organization_id, project_id, "Code component not found."
+    )
+    updates = payload.model_dump(exclude_unset=True)
+    if "owner_user_id" in updates:
+        _verify_org_user_reference(db, organization_id, updates["owner_user_id"])
+    for field, val in updates.items():
+        cleaned = val.strip() if field == "name" and isinstance(val, str) else val
+        setattr(comp, field, cleaned)
     db.flush()
     return {
         "id": comp.id,

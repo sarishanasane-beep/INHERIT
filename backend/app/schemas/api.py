@@ -70,6 +70,15 @@ class ProjectCreate(BaseModel):
     tech_stack: str = Field(default="", max_length=500)
 
 
+class ProjectUpdate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    name: str | None = Field(default=None, min_length=1, max_length=200)
+    description: str | None = Field(default=None, max_length=5000)
+    goals: str | None = Field(default=None, max_length=5000)
+    tech_stack: str | None = Field(default=None, max_length=500)
+    status: Literal["planning", "active", "paused", "completed", "archived"] | None = None
+
+
 class ProjectOut(BaseModel):
     id: str
     organization_id: str
@@ -106,6 +115,7 @@ class TaskCreate(BaseModel):
     status: TaskStatus = TaskStatus.TO_DO
     priority: Literal["low", "medium", "high", "urgent"] = "medium"
     assignee_user_id: str | None = None
+    due_date: datetime | None = None
 
 
 class TaskUpdate(BaseModel):
@@ -115,6 +125,7 @@ class TaskUpdate(BaseModel):
     status: TaskStatus | None = None
     priority: Literal["low", "medium", "high", "urgent"] | None = None
     assignee_user_id: str | None = None
+    due_date: datetime | None = None
 
 
 class TaskDependencyCreate(BaseModel):
@@ -132,6 +143,7 @@ class TaskOut(BaseModel):
     priority: str
     assignee_user_id: str | None
     creator_user_id: str
+    due_date: datetime | None = None
     created_at: datetime
     updated_at: datetime
 
@@ -205,6 +217,15 @@ class DecisionCreate(BaseModel):
     consequences: str = Field(default="", max_length=10_000)
     status: Literal["proposed", "accepted", "rejected", "superseded", "under_review"] = "proposed"
     supporting_source_ids: list[str] = Field(default_factory=list)
+
+
+class DecisionUpdate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    title: str | None = Field(default=None, min_length=1, max_length=300)
+    chosen_solution: str | None = Field(default=None, min_length=1, max_length=10_000)
+    rationale: str | None = Field(default=None, min_length=1, max_length=10_000)
+    consequences: str | None = Field(default=None, max_length=10_000)
+    status: Literal["proposed", "accepted", "rejected", "superseded", "under_review"] | None = None
 
 
 class DecisionOut(BaseModel):
@@ -283,6 +304,15 @@ class CodeComponentCreate(BaseModel):
     component_type: Literal["service", "module", "api_route", "model", "worker", "ui", "external"]
     repo_path: str = Field(default="", max_length=400)
     description: str = Field(default="", max_length=5000)
+    owner_user_id: str | None = None
+
+
+class CodeComponentUpdate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    name: str | None = Field(default=None, min_length=1, max_length=200)
+    component_type: Literal["service", "module", "api_route", "model", "worker", "ui", "external"] | None = None
+    repo_path: str | None = Field(default=None, max_length=400)
+    description: str | None = Field(default=None, max_length=5000)
     owner_user_id: str | None = None
 
 

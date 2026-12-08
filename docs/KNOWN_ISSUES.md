@@ -10,3 +10,5 @@
    - Binary PDFs are stored safely with `stored_pending_binary_extraction` status rather than fabricated text; S3, ClamAV, and email remain explicit integration boundaries.
 5. **In-memory rate limiting:**
    - `backend/app/main.py` uses an in-memory per-IP sliding window sufficient for single-process dev/beta; multi-replica production deployments will require Redis-backed shared rate limiting.
+6. **Keyword-based search scale ceiling:**
+   - `backend/app/ai/retrieval/keyword_search.py` performs filtered keyword retrieval suitable for local/early pilot projects; large repositories will need PostgreSQL GIN `tsvector` indexing.

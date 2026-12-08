@@ -42,10 +42,18 @@ Visit `http://localhost:5173`. Sign in via the local Dev Auth screen (disabled a
 # Phase 0 deterministic spike
 .\.venv\Scripts\python.exe scripts/phase0_spike.py
 
-# Frontend tests & production build (from frontend/)
+# Frontend tests, production build & Playwright browser E2E suite (from frontend/)
 npm test
 npm run build
+npx playwright test --reporter=list
 ```
 
-## Governing Specification
-- [docs/product/INHERIT.docx](docs/product/INHERIT.docx) (Master Specification v3.0)
+## Key Documentation
+- [Governing Specification (INHERIT.docx)](docs/product/INHERIT.docx)
+- [Demo Environment & Walkthrough](docs/DEMO_ENVIRONMENT.md)
+- [End-to-End Test Strategy](docs/testing/END_TO_END_TEST_STRATEGY.md)
+- [Performance Baseline](docs/testing/PERFORMANCE_BASELINE.md)
+- [PostgreSQL CI Results](docs/testing/POSTGRESQL_CI_RESULTS.md)
+- [Backup & Recovery](docs/BACKUP_AND_RECOVERY.md)
+- [Private Beta Plan](docs/PRIVATE_BETA_PLAN.md)
+- [Autonomous Product Completion Report](docs/AUTONOMOUS_PRODUCT_COMPLETION_REPORT.md)
