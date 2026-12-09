@@ -36,11 +36,22 @@ jobs:
           python-version: "3.12"
       - run: python -m pip install -r requirements.txt
       - name: Run Alembic migrations on PostgreSQL 16
-        run: python -m alembic upgrade head
-      - name: Verify idempotent seed against PostgreSQL 16
         run: |
+          set -o pipefail
+          {
+            echo "=== Python Version ==="
+            python --version
+            echo "=== Alembic Upgrade ==="
+            python -m alembic upgrade head
+            echo "=== Alembic Current ==="
+            python -m alembic current
+          } 2>&1 | tee alembic-migrate.log
+      - name: Verify idempotent seed and PostgreSQL version/role diagnostics
+        run: |
+          set -o pipefail
           python scripts/seed_dev_db.py
           python scripts/seed_dev_db.py
+          python -c "import os; from sqlalchemy import create_engine, text; e=create_engine(os.environ['TEST_DATABASE_URL']); c=e.connect(); print('PG_VERSION=', c.execute(text('SELECT version()')).scalar_one()); print('ADMIN_ROLE=', c.execute(text('SELECT current_user, rolsuper, rolbypassrls FROM pg_roles WHERE rolname = current_user')).one()); c.close(); e.dispose()" 2>&1 | tee pg-diag.log
       - name: Run full pytest suite (fails if live PostgreSQL RLS test is skipped)
         run: |
           set -o pipefail
@@ -49,8 +60,11 @@ jobs:
         if: failure()
         uses: actions/upload-artifact@v4
         with:
-          name: backend-failure-diagnostics
+          name: backend-failure-diagnostics-${{ github.run_id }}-${{ github.run_attempt }}
+          if-no-files-found: ignore
           path: |
+            alembic-migrate.log
+            pg-diag.log
             backend-pytest.log
             backend-junit.xml
           retention-days: 7
@@ -102,7 +116,8 @@ jobs:
         if: failure()
         uses: actions/upload-artifact@v4
         with:
-          name: playwright-failure-artifacts
+          name: playwright-failure-artifacts-${{ github.run_id }}-${{ github.run_attempt }}
+          if-no-files-found: ignore
           path: |
             frontend/test-results
             frontend/playwright-report

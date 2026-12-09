@@ -92,6 +92,14 @@ def test_offline_postgresql_migration_sql_contains_rls_and_fks() -> None:
         assert f'ALTER TABLE "{table}" FORCE ROW LEVEL SECURITY;' in sql
 
 
+def test_require_pg_rls_rejects_missing_or_sqlite_url(monkeypatch) -> None:
+    """INHERIT_REQUIRE_PG_RLS=1 must fail closed when URL is missing or non-PostgreSQL."""
+    monkeypatch.setenv("INHERIT_REQUIRE_PG_RLS", "1")
+    monkeypatch.setattr("backend.tests.test_postgresql_rls.IS_PG_CONFIGURED", False)
+    with pytest.raises(pytest.fail.Exception, match="INHERIT_REQUIRE_PG_RLS=1 requires TEST_DATABASE_URL"):
+        test_live_postgresql_rls_non_superuser_isolation()
+
+
 def test_live_postgresql_rls_non_superuser_isolation() -> None:
     """Verify migrations, NOBYPASSRLS enforcement across domain tables, pooling, API, and worker."""
     if not IS_PG_CONFIGURED:
@@ -174,6 +182,19 @@ def test_live_postgresql_rls_non_superuser_isolation() -> None:
     app_engine = create_engine(app_url, pool_size=1, max_overflow=0)
     SessionLocal = sessionmaker(bind=app_engine)
 
+    # Verify role privileges AND PostgreSQL version directly on the actual restricted app_engine connection
+    with SessionLocal() as db:
+        pg_ver = str(db.execute(text("SELECT version()")).scalar_one())
+        assert "PostgreSQL" in pg_ver
+        cur_user, is_super, has_bypass = db.execute(
+            text(
+                "SELECT current_user, rolsuper, rolbypassrls FROM pg_roles WHERE rolname = current_user"
+            )
+        ).one()
+        assert cur_user == "inherit_app_rls_test"
+        assert is_super is False
+        assert has_bypass is False
+
     # Populate domain rows in Org A and Org B using transaction-local tenant contexts
     with SessionLocal() as db:
         set_tenant_context(db, "org-rls-a")
@@ -249,8 +270,12 @@ def test_live_postgresql_rls_non_superuser_isolation() -> None:
         )
         db.commit()
 
-    # Matrix check 1: Missing tenant context fails closed across all core tables
+    # Matrix check 1: Missing, empty, and invalid tenant/user context fail closed across all core tables
     with SessionLocal() as db:
+        with pytest.raises(ValueError):
+            set_tenant_context(db, "")
+        with pytest.raises(ValueError):
+            set_user_context(db, "   ")
         for tbl in (
             "projects",
             "tasks",
@@ -264,7 +289,22 @@ def test_live_postgresql_rls_non_superuser_isolation() -> None:
         ):
             assert db.execute(text(f"SELECT count(*) FROM {tbl}")).scalar_one() == 0
 
-    # Matrix check 2: Pooled connection switching from Org B never reads Org A rows
+        # Empty-string and bogus org context also return 0 rows
+        db.execute(text("SELECT set_config('app.current_organization_id', '', true)"))
+        assert db.execute(text("SELECT count(*) FROM projects")).scalar_one() == 0
+        db.execute(text("SELECT set_config('app.current_organization_id', 'invalid-org-999', true)"))
+        assert db.execute(text("SELECT count(*) FROM projects")).scalar_one() == 0
+        db.rollback()
+
+    # Matrix check 2: Correct Org A access vs Pooled Org B read/write/update/delete isolation
+    with SessionLocal() as db:
+        set_tenant_context(db, "org-rls-a")
+        assert (
+            db.execute(text("SELECT id FROM projects WHERE id = 'proj-rls-a'")).scalar_one()
+            == "proj-rls-a"
+        )
+        db.rollback()
+
     with SessionLocal() as db:
         set_tenant_context(db, "org-rls-b")
         for tbl in (
@@ -282,7 +322,7 @@ def test_live_postgresql_rls_non_superuser_isolation() -> None:
                 ).scalar_one()
                 == 0
             )
-        # Matrix check 3: Cross-tenant write rejected by RLS WITH CHECK
+        # Cross-tenant INSERT rejected by RLS WITH CHECK
         with pytest.raises(DBAPIError):
             db.execute(
                 text(
@@ -290,6 +330,37 @@ def test_live_postgresql_rls_non_superuser_isolation() -> None:
                     "VALUES ('bad-write', 'org-rls-a', 'proj-rls-a', 'Bad', '', 'to_do', 'medium', 'u-rls-b', now(), now())"
                 )
             )
+        db.rollback()
+
+    with SessionLocal() as db:
+        set_tenant_context(db, "org-rls-b")
+        upd = db.execute(text("UPDATE projects SET name = 'Hacked' WHERE id = 'proj-rls-a'"))
+        assert upd.rowcount == 0
+        dlt = db.execute(text("DELETE FROM projects WHERE id = 'proj-rls-a'"))
+        assert dlt.rowcount == 0
+        db.commit()
+
+    # Rollback + single-connection pool cleanup check on PostgreSQL
+    with SessionLocal() as db:
+        set_tenant_context(db, "org-rls-a")
+        db.execute(
+            text(
+                "INSERT INTO tasks (id, organization_id, project_id, title, description, status, priority, creator_user_id, created_at, updated_at) "
+                "VALUES ('pg-rollback-task', 'org-rls-a', 'proj-rls-a', 'Rollback Task', '', 'to_do', 'medium', 'u-rls-a', now(), now())"
+            )
+        )
+        db.rollback()
+        clear_tenant_context(db)
+        assert db.in_transaction() is False
+
+    with SessionLocal() as db:
+        set_tenant_context(db, "org-rls-b")
+        assert db.execute(text("SELECT count(*) FROM tasks WHERE id = 'pg-rollback-task'")).scalar_one() == 0
+        assert db.execute(text("SELECT count(*) FROM tasks WHERE organization_id = 'org-rls-a'")).scalar_one() == 0
+        db.rollback()
+        set_tenant_context(db, "org-rls-a")
+        assert db.execute(text("SELECT count(*) FROM tasks WHERE id = 'pg-rollback-task'")).scalar_one() == 0
+        assert db.execute(text("SELECT name FROM projects WHERE id = 'proj-rls-a'")).scalar_one() == "A"
         db.rollback()
 
     # Matrix check 4: Cross-tenant composite FK rejected even when tenant context is set
@@ -315,7 +386,7 @@ def test_live_postgresql_rls_non_superuser_isolation() -> None:
         assert db.execute(text("SELECT count(*) FROM notifications WHERE recipient_user_id = 'u-rls-a'")).scalar_one() == 0
         db.rollback()
 
-    # Matrix check 6: Full FastAPI + Worker end-to-end execution under NOBYPASSRLS role
+    # Matrix check 6: Full FastAPI (uncommitted flush + audit/notif + private AI) & Worker under NOBYPASSRLS
     with tempfile.TemporaryDirectory() as tmp:
         cfg = Settings(
             inherit_env="test",
@@ -327,13 +398,30 @@ def test_live_postgresql_rls_non_superuser_isolation() -> None:
         )
         pg_app = create_app(cfg, init_sqlite_schema=False)
         pg_client = TestClient(pg_app)
+
         login_resp = pg_client.post(
             "/api/v1/auth/dev-login",
             json={"email": "pguser@example.com", "display_name": "PG User"},
         )
         assert login_resp.status_code == 200
-        tok = login_resp.json()["access_token"]
-        hdrs = {"Authorization": f"Bearer {tok}"}
+        pguser_id = login_resp.json()["user_id"]
+        hdrs = {"Authorization": f"Bearer {login_resp.json()['access_token']}"}
+
+        login2 = pg_client.post(
+            "/api/v1/auth/dev-login",
+            json={"email": "pgmember2@example.com", "display_name": "PG Member Two"},
+        )
+        assert login2.status_code == 200
+        pgmember2_id = login2.json()["user_id"]
+        hdrs2 = {"Authorization": f"Bearer {login2.json()['access_token']}"}
+
+        # Org B user must never read PG Live Org's project
+        login_b = pg_client.post(
+            "/api/v1/auth/dev-login",
+            json={"email": "pgother@example.com", "display_name": "PG Other Org"},
+        )
+        assert login_b.status_code == 200
+        hdrs_b = {"Authorization": f"Bearer {login_b.json()['access_token']}"}
 
         org_resp = pg_client.post(
             "/api/v1/organizations",
@@ -344,13 +432,93 @@ def test_live_postgresql_rls_non_superuser_isolation() -> None:
         org_id = org_resp.json()["id"]
         assert any(o["id"] == org_id for o in pg_client.get("/api/v1/organizations", headers=hdrs).json())
 
-        # Worker isolation check: running Org A job under Org B tenant id returns not_found
+        assert (
+            pg_client.post(
+                f"/api/v1/organizations/{org_id}/members",
+                json={"email": "pgmember2@example.com", "role": "org_member"},
+                headers=hdrs,
+            ).status_code
+            == 201
+        )
+        proj_resp = pg_client.post(
+            f"/api/v1/organizations/{org_id}/projects",
+            json={"name": "PG Live Proj", "slug": f"pg-proj-{os.getpid()}"},
+            headers=hdrs,
+        )
+        assert proj_resp.status_code == 201
+        proj_id = proj_resp.json()["id"]
+
+        assert (
+            pg_client.post(
+                f"/api/v1/organizations/{org_id}/projects/{proj_id}/members",
+                json={"user_id": pgmember2_id, "role": "member"},
+                headers=hdrs,
+            ).status_code
+            == 201
+        )
+        # Same-org user notification read & dirty update commit under NOBYPASSRLS
+        notifs2 = pg_client.get("/api/v1/notifications", headers=hdrs2)
+        assert notifs2.status_code == 200
+        assert len(notifs2.json()) >= 1
+        notif_id = notifs2.json()[0]["id"]
+        assert pg_client.post(f"/api/v1/notifications/{notif_id}/read", headers=hdrs2).status_code == 200
+
+        # Tenant write & cross-org isolation via HTTP
+        task_resp = pg_client.post(
+            f"/api/v1/organizations/{org_id}/projects/{proj_id}/tasks",
+            json={"title": "PG Task", "description": "Persisted under NOBYPASSRLS"},
+            headers=hdrs,
+        )
+        assert task_resp.status_code == 201
+        assert (
+            pg_client.get(
+                f"/api/v1/organizations/{org_id}/projects/{proj_id}/tasks", headers=hdrs_b
+            ).status_code
+            == 404
+        )
+
+        # Private AI conversation stays isolated from same-org project member
+        ask_resp = pg_client.post(
+            f"/api/v1/organizations/{org_id}/projects/{proj_id}/assistant/ask",
+            json={"question": "What does PG Task persist?"},
+            headers=hdrs,
+        )
+        assert ask_resp.status_code == 201
+        convo_id = ask_resp.json()["conversation_id"]
+        assert (
+            pg_client.get(
+                f"/api/v1/organizations/{org_id}/projects/{proj_id}/conversations/{convo_id}/messages",
+                headers=hdrs2,
+            ).status_code
+            == 403
+        )
+
+        # Upload a source document and verify tenant-scoped Worker extraction isolation + execution
+        up_resp = pg_client.post(
+            f"/api/v1/organizations/{org_id}/projects/{proj_id}/documents",
+            files={"file": ("pg_spec.md", b"PostgreSQL RLS uses transaction-local GUCs.", "text/markdown")},
+            headers=hdrs,
+        )
+        assert up_resp.status_code == 201
+        sources = pg_client.get(
+            f"/api/v1/organizations/{org_id}/projects/{proj_id}/knowledge/sources", headers=hdrs
+        ).json()
+        source_id = sources[0]["id"]
+
         sf_pg = pg_app.state.session_factory
         with sf_pg() as db:
             set_tenant_context(db, org_id)
-            job = enqueue_tenant_job(db, org_id, "unknown_noop", {}, idempotency_key="pg-rls-job")
+            job = enqueue_tenant_job(
+                db,
+                org_id,
+                "extract_source_knowledge",
+                {"actor_user_id": pguser_id, "source_id": source_id},
+                project_id=proj_id,
+                idempotency_key="pg-rls-job",
+            )
             db.commit()
             job_id = job.id
 
         assert process_single_job(sf_pg, job_id, "org-rls-b") == "not_found"
+        assert process_single_job(sf_pg, job_id, org_id) == "succeeded"
         pg_app.state.engine.dispose()

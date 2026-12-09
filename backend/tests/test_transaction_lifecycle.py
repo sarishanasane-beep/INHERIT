@@ -193,3 +193,40 @@ def test_user_context_non_tenant_routes_and_notification_flush_order(tmp_path: P
         assert wdb.info.get("organization_id") == org["id"]
         assert wdb.scalar(select(Project).where(Project.id == proj["id"])) is not None
     assert org_id_ctx.get() is None
+
+
+def test_app_domain_error_rolls_back_and_clears_context(tmp_path: Path) -> None:
+    """Domain errors (403/422) after ORM staging must roll back writes and reset context."""
+    app, client = _make_app_and_client(tmp_path)
+    headers_owner, _ = _login(client, "dom_owner@example.com", "Domain Owner")
+    headers_mem, mem_id = _login(client, "dom_mem@example.com", "Domain Member")
+
+    org = client.post(
+        "/api/v1/organizations", json={"name": "Dom Org", "slug": "dom-org"}, headers=headers_owner
+    ).json()
+    client.post(
+        f"/api/v1/organizations/{org['id']}/members",
+        json={"email": "dom_mem@example.com", "role": "org_member"},
+        headers=headers_owner,
+    )
+    proj = client.post(
+        f"/api/v1/organizations/{org['id']}/projects",
+        json={"name": "Dom Proj", "slug": "dom-proj"},
+        headers=headers_owner,
+    ).json()
+    client.post(
+        f"/api/v1/organizations/{org['id']}/projects/{proj['id']}/members",
+        json={"user_id": mem_id, "role": "viewer"},
+        headers=headers_owner,
+    )
+
+    # Viewer attempting write returns 403 and leaves zero tasks & clean request context
+    denied = client.post(
+        f"/api/v1/organizations/{org['id']}/projects/{proj['id']}/tasks",
+        json={"title": "Denied Viewer Task", "description": ""},
+        headers=headers_mem,
+    )
+    assert denied.status_code == 403
+    assert org_id_ctx.get() is None
+    with app.state.session_factory() as db:
+        assert db.scalar(select(Task).where(Task.title == "Denied Viewer Task")) is None
