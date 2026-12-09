@@ -75,7 +75,7 @@ def clear_tenant_context(db: Session) -> None:
     db.info.pop("organization_id", None)
     db.info.pop("user_id", None)
     dialect = db.bind.dialect.name if db.bind is not None else ""
-    if dialect == "postgresql":
+    if dialect == "postgresql" and db.in_transaction():
         db.execute(text("SELECT set_config('app.current_organization_id', '', true)"))
         db.execute(text("SELECT set_config('app.current_user_id', '', true)"))
 

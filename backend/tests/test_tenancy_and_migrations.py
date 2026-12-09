@@ -181,3 +181,33 @@ def test_rls_migration_file_covers_tenant_tables() -> None:
     assert "current_setting('app.current_organization_id', true)" in content
     for table in ("projects", "tasks", "documents", "knowledge_facts", "handovers", "audit_logs"):
         assert f'"{table}"' in content
+
+
+def test_transactional_route_preserves_tenant_context_until_commit_flush(tmp_path: Path) -> None:
+    """Ensure un-flushed tenant ORM writes flush during commit BEFORE tenant context is cleared."""
+    from sqlalchemy import event
+    from sqlalchemy.orm import Session as OrmSession
+
+    client = _make_client(tmp_path)
+    token, _ = _login(client, "rls_flush_check@example.com", "Flush Check")
+
+    observed_contexts: list[str | None] = []
+
+    def _record_before_flush(session: OrmSession, _flush_context, _instances) -> None:
+        for obj in session.new:
+            if isinstance(obj, OrganizationMember):
+                observed_contexts.append(session.info.get("organization_id"))
+
+    event.listen(OrmSession, "before_flush", _record_before_flush)
+    try:
+        resp = client.post(
+            "/api/v1/organizations",
+            json={"name": "Flush Org", "slug": "flush-org"},
+            headers={"Authorization": f"Bearer {token}"},
+        )
+        assert resp.status_code == 201
+        org_id = resp.json()["id"]
+    finally:
+        event.remove(OrmSession, "before_flush", _record_before_flush)
+
+    assert observed_contexts == [org_id]
