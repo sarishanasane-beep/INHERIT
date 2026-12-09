@@ -9,7 +9,7 @@ services:
       POSTGRES_PASSWORD: ${LOCAL_PG_ADMIN_PASSWORD:-local_compose_admin_pw}
       POSTGRES_DB: ${LOCAL_PG_DB:-inherit}
     ports:
-      - "5432:5432"
+      - "127.0.0.1:5432:5432"
     volumes:
       - inherit_pg_data:/var/lib/postgresql/data
       - ./infra/postgres-init:/docker-entrypoint-initdb.d:ro
@@ -98,8 +98,8 @@ services:
       MINIO_ROOT_PASSWORD: ${LOCAL_MINIO_PASSWORD:-local_minio_secret_pw}
     command: server /data --console-address ":9001"
     ports:
-      - "9000:9000"
-      - "9001:9001"
+      - "127.0.0.1:9000:9000"
+      - "127.0.0.1:9001:9001"
     volumes:
       - inherit_minio_data:/data
 
@@ -108,7 +108,7 @@ services:
     image: clamav/clamav:1.4
     profiles: ["security"]
     ports:
-      - "3310:3310"
+      - "127.0.0.1:3310:3310"
 
 volumes:
   inherit_pg_data:

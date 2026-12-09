@@ -18,7 +18,7 @@ from backend.app.core.metrics import metrics_registry
 from backend.app.db.base import utc_now
 from backend.app.db.session import create_db_engine, create_session_factory, tenant_transaction
 from backend.app.models.operations import BackgroundJob
-from backend.app.models.tenancy import Organization, ProjectMember
+from backend.app.models.tenancy import Organization, Project, ProjectMember
 from backend.app.security.rbac import PROJECT_WRITE_ROLES
 from backend.app.services.knowledge_service import extract_claims_from_source
 
@@ -129,6 +129,14 @@ def process_single_job(
             if job.job_type == "extract_source_knowledge":
                 if not job.project_id:
                     raise ValueError("Job missing required project_id.")
+                project = db.scalar(
+                    select(Project).where(
+                        Project.organization_id == job.organization_id,
+                        Project.id == job.project_id,
+                    )
+                )
+                if project is None or project.status != "active":
+                    raise ValueError("Target project is missing or inactive.")
                 actor_user_id = str(payload.get("actor_user_id", "")).strip()
                 source_id = str(payload.get("source_id", "")).strip()
                 if not actor_user_id or not source_id:
@@ -197,26 +205,73 @@ def process_single_job(
         return job.status
 
 
-def claim_and_process_next_job(session_factory: sessionmaker[Session]) -> str | None:
+def compute_retry_backoff_seconds(
+    attempt_count: int,
+    *,
+    base_seconds: float = 2.0,
+    max_seconds: float = 300.0,
+) -> float:
+    """Compute bounded exponential retry delay so failed jobs do not hot-loop."""
+    if attempt_count <= 0:
+        return 0.0
+    return min(max_seconds, base_seconds * (2 ** min(attempt_count - 1, 8)))
+
+
+def _is_retry_eligible(
+    job: BackgroundJob,
+    now_dt,
+    *,
+    retry_backoff_base_seconds: float,
+) -> bool:
+    if job.status == "queued":
+        return True
+    if job.status != "retry_scheduled":
+        return False
+    if job.completed_at is None or retry_backoff_base_seconds <= 0.0:
+        return True
+    completed_at = job.completed_at
+    if completed_at.tzinfo is None:
+        completed_at = completed_at.replace(tzinfo=now_dt.tzinfo)
+    elapsed = (now_dt - completed_at).total_seconds()
+    return elapsed >= compute_retry_backoff_seconds(
+        job.attempt_count,
+        base_seconds=retry_backoff_base_seconds,
+    )
+
+
+def claim_and_process_next_job(
+    session_factory: sessionmaker[Session],
+    *,
+    retry_backoff_base_seconds: float = 2.0,
+) -> str | None:
     """Poll queued/retryable jobs per tenant without bypassing PostgreSQL RLS."""
     with session_factory() as db:
         org_ids = list(db.scalars(select(Organization.id).order_by(Organization.created_at.asc())))
 
+    now_dt = utc_now()
     for org_id in org_ids:
         next_job_id: str | None = None
         with tenant_transaction(session_factory, org_id) as db:
-            next_job = db.scalar(
-                select(BackgroundJob)
-                .where(
-                    BackgroundJob.organization_id == org_id,
-                    BackgroundJob.status.in_(("queued", "retry_scheduled")),
-                    BackgroundJob.attempt_count < BackgroundJob.max_attempts,
-                )
-                .order_by(BackgroundJob.created_at.asc())
-                .limit(1)
+            candidates = list(
+                db.scalars(
+                    select(BackgroundJob)
+                    .where(
+                        BackgroundJob.organization_id == org_id,
+                        BackgroundJob.status.in_(("queued", "retry_scheduled")),
+                        BackgroundJob.attempt_count < BackgroundJob.max_attempts,
+                    )
+                    .order_by(BackgroundJob.created_at.asc())
+                    .limit(10)
+                ).all()
             )
-            if next_job is not None:
-                next_job_id = next_job.id
+            for candidate in candidates:
+                if _is_retry_eligible(
+                    candidate,
+                    now_dt,
+                    retry_backoff_base_seconds=retry_backoff_base_seconds,
+                ):
+                    next_job_id = candidate.id
+                    break
         if next_job_id is not None:
             return process_single_job(session_factory, next_job_id, org_id)
     return None

@@ -65,6 +65,10 @@ class Settings(BaseSettings):
     bharatcode_model: str = ""
     ai_daily_token_limit_per_org: int = Field(default=100_000, gt=0)
 
+    # Protected operational metrics authorization (dedicated token or allowlisted operator subjects)
+    metrics_auth_token: str = ""
+    metrics_operator_subjects: str = ""
+
     def cors_origins_list(self) -> list[str]:
         """Parse comma-separated CORS origins cleanly."""
         return [

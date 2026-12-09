@@ -17,7 +17,8 @@
 
 - **PKCE Client ([oidc.ts](file:///D:/Projects/INHERIT/frontend/src/features/auth/oidc.ts), [AuthContext.tsx](file:///D:/Projects/INHERIT/frontend/src/features/auth/AuthContext.tsx)):**
   - Enabled with `VITE_AUTH_MODE=oidc_pkce` (hides local dev-login form completely in [LoginPage.tsx](file:///D:/Projects/INHERIT/frontend/src/pages/LoginPage.tsx)).
-  - Generates cryptographic random `state` + `code_verifier`, derives RFC 7636 `S256` `code_challenge`, stores temporary PKCE state cleanly in `sessionStorage`, and exchanges the code at `/auth/callback` ([OidcCallbackPage.tsx](file:///D:/Projects/INHERIT/frontend/src/pages/OidcCallbackPage.tsx)).
+  - Enforces HTTPS endpoints (`http://localhost`/`127.0.0.1` permitted only for local dev/testing), generates cryptographic `state`, `nonce`, and RFC 7636 `S256` `code_verifier`, binds a 10-minute authorization TTL, consumes single-use `sessionStorage` transaction state immediately on `/auth/callback` ([OidcCallbackPage.tsx](file:///D:/Projects/INHERIT/frontend/src/pages/OidcCallbackPage.tsx)) to reject replays, verifies the returned `id_token` `nonce`, and validates same-origin logout redirects via `buildSafeOidcLogoutUrl`.
+  - Stores active tokens in tab-scoped `sessionStorage` rather than `localStorage` (eliminating cross-tab/persistent disk leakage; next-step defense is a BFF `HttpOnly` cookie session once gateway proxying is introduced).
   - Hydrates the user profile via `GET /api/v1/auth/me` and clears session on `401` (`inherit:unauthorized`).
 
 ---

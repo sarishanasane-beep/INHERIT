@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
+import hmac
 import json
 
-from fastapi import APIRouter, Depends, Query
+from fastapi import APIRouter, Depends, Header, Query
 from fastapi.responses import JSONResponse
 from sqlalchemy import func, select, text
 from sqlalchemy.orm import Session
@@ -43,7 +44,7 @@ from backend.app.schemas.api import (
     ProjectUpdate,
     UserOut,
 )
-from backend.app.security.auth import DevJwtAuthProvider, build_auth_provider
+from backend.app.security.auth import AuthError, DevJwtAuthProvider, build_auth_provider
 from backend.app.security.rbac import (
     ORG_ADMIN_ROLES,
     PROJECT_ADMIN_ROLES,
@@ -100,8 +101,35 @@ def readiness_check(
 
 
 @router.get("/metrics")
-def get_metrics() -> dict[str, float | int]:
-    """Return aggregate operational counters without tenant IDs, PII, or secrets."""
+def get_metrics(
+    authorization: str | None = Header(default=None),
+    x_metrics_token: str | None = Header(default=None, alias="X-Metrics-Token"),
+    db: Session = Depends(get_db),
+    settings: Settings = Depends(get_app_settings),
+) -> dict[str, float | int]:
+    """Return aggregate operational counters strictly to authorized monitoring/operator callers."""
+    configured_token = settings.metrics_auth_token.strip()
+    presented_bearer = (
+        authorization.split(" ", 1)[1].strip()
+        if authorization and authorization.lower().startswith("bearer ")
+        else ""
+    )
+
+    if configured_token:
+        if x_metrics_token and hmac.compare_digest(x_metrics_token.strip(), configured_token):
+            return metrics_registry.snapshot()
+        if presented_bearer and hmac.compare_digest(presented_bearer, configured_token):
+            return metrics_registry.snapshot()
+
+    if not presented_bearer:
+        raise AuthError("Monitoring or operator authentication is required for metrics.")
+
+    caller = get_current_user(authorization=authorization, db=db, settings=settings)
+    allowed_operators = {
+        s.strip() for s in settings.metrics_operator_subjects.split(",") if s.strip()
+    }
+    if caller.external_subject not in allowed_operators:
+        raise ForbiddenError("Dedicated monitoring/operator permission is required for metrics.")
     return metrics_registry.snapshot()
 
 

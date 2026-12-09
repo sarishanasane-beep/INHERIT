@@ -81,6 +81,7 @@ class S3ObjectStorageStub(ObjectStorage):
 import re as _re
 from pathlib import Path as _Path
 from typing import Any as _Any, Protocol as _Protocol
+from urllib.parse import unquote as _unquote
 
 from backend.app.core.errors import AppError as _AppError
 from backend.app.core.metrics import metrics_registry as _metrics_registry
@@ -148,12 +149,17 @@ class S3ObjectStorage(ObjectStorage):
     @staticmethod
     def _object_key(organization_id: str, storage_key: str) -> str:
         org = organization_id.strip()
-        key = _Path(storage_key.strip()).name
+        raw_key = storage_key.strip()
+        decoded_org = _unquote(org)
+        decoded_key = _unquote(raw_key)
+        if decoded_org != org or decoded_key != raw_key:
+            raise ValueError("Encoded path characters are not permitted in S3 object keys.")
+        key = _Path(raw_key).name
         if not org or not _SAFE_KEY_SEGMENT_RE.fullmatch(org) or org in {".", ".."}:
             raise ValueError("Invalid organization_id for S3 object key.")
         if (
-            not storage_key
-            or key != storage_key.strip()
+            not raw_key
+            or key != raw_key
             or not _SAFE_KEY_SEGMENT_RE.fullmatch(key)
             or key in {".", ".."}
         ):

@@ -31,6 +31,47 @@ export interface OidcTokenResponse {
 
 const OIDC_STATE_KEY = "inherit_oidc_state";
 const OIDC_VERIFIER_KEY = "inherit_oidc_code_verifier";
+const OIDC_NONCE_KEY = "inherit_oidc_nonce";
+const OIDC_ISSUED_AT_KEY = "inherit_oidc_issued_at";
+const OIDC_MAX_AUTH_AGE_MS = 10 * 60 * 1000;
+
+export function assertSafeOidcUrl(rawUrl: string, label = "URL"): string {
+  const trimmed = rawUrl.trim();
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    throw new Error(`Invalid OIDC ${label}.`);
+  }
+  if (parsed.username || parsed.password) {
+    throw new Error(`OIDC ${label} must not embed credentials.`);
+  }
+  const isLocalDev =
+    parsed.protocol === "http:" &&
+    (parsed.hostname === "localhost" || parsed.hostname === "127.0.0.1");
+  if (parsed.protocol !== "https:" && !isLocalDev) {
+    throw new Error(`OIDC ${label} must use HTTPS.`);
+  }
+  return parsed.toString();
+}
+
+function decodeJwtPayloadUnsafeForNonceCheck(token: string): Record<string, unknown> {
+  const parts = token.split(".");
+  if (parts.length !== 3) {
+    throw new Error("Malformed OIDC ID token.");
+  }
+  const base64 = parts[1].replace(/-/g, "+").replace(/_/g, "/");
+  const padded = base64.padEnd(Math.ceil(base64.length / 4) * 4, "=");
+  const decoded = atob(padded);
+  return JSON.parse(decoded) as Record<string, unknown>;
+}
+
+function clearPendingOidcTransaction(): void {
+  sessionStorage.removeItem(OIDC_STATE_KEY);
+  sessionStorage.removeItem(OIDC_VERIFIER_KEY);
+  sessionStorage.removeItem(OIDC_NONCE_KEY);
+  sessionStorage.removeItem(OIDC_ISSUED_AT_KEY);
+}
 
 export function getAuthMode(): FrontendAuthMode {
   const mode = (import.meta.env.VITE_AUTH_MODE || "dev_jwt").trim();
@@ -50,6 +91,8 @@ export function getOidcConfig(): OidcConfig | null {
   if (!authority || !clientId || !redirectUri) {
     return null;
   }
+  assertSafeOidcUrl(authority, "authority");
+  assertSafeOidcUrl(redirectUri, "redirect URI");
   return { authority, clientId, redirectUri, scopes, audience };
 }
 
@@ -74,7 +117,8 @@ export async function computeCodeChallengeS256(codeVerifier: string): Promise<st
 }
 
 export async function discoverOidcMetadata(authority: string): Promise<OidcDiscoveryMetadata> {
-  const url = `${authority.replace(/\/+$/, "")}/.well-known/openid-configuration`;
+  const safeAuthority = assertSafeOidcUrl(authority, "authority").replace(/\/+$/, "");
+  const url = `${safeAuthority}/.well-known/openid-configuration`;
   const resp = await fetch(url);
   if (!resp.ok) {
     throw new Error(`OIDC discovery failed (${resp.status}).`);
@@ -84,20 +128,33 @@ export async function discoverOidcMetadata(authority: string): Promise<OidcDisco
     throw new Error("OIDC discovery document missing authorization or token endpoint.");
   }
   return {
-    authorization_endpoint: data.authorization_endpoint,
-    token_endpoint: data.token_endpoint,
-    end_session_endpoint: data.end_session_endpoint,
+    authorization_endpoint: assertSafeOidcUrl(
+      data.authorization_endpoint,
+      "authorization endpoint"
+    ),
+    token_endpoint: assertSafeOidcUrl(data.token_endpoint, "token endpoint"),
+    end_session_endpoint: data.end_session_endpoint
+      ? assertSafeOidcUrl(data.end_session_endpoint, "end session endpoint")
+      : undefined,
   };
 }
 
-export async function buildOidcAuthorizationUrl(config: OidcConfig): Promise<string> {
+export async function buildOidcAuthorizationUrl(
+  config: OidcConfig,
+  nowMs: number = Date.now()
+): Promise<string> {
+  assertSafeOidcUrl(config.authority, "authority");
+  assertSafeOidcUrl(config.redirectUri, "redirect URI");
   const metadata = await discoverOidcMetadata(config.authority);
   const state = generateRandomBase64Url(24);
+  const nonce = generateRandomBase64Url(24);
   const codeVerifier = generateRandomBase64Url(48);
   const codeChallenge = await computeCodeChallengeS256(codeVerifier);
 
   sessionStorage.setItem(OIDC_STATE_KEY, state);
   sessionStorage.setItem(OIDC_VERIFIER_KEY, codeVerifier);
+  sessionStorage.setItem(OIDC_NONCE_KEY, nonce);
+  sessionStorage.setItem(OIDC_ISSUED_AT_KEY, String(nowMs));
 
   const url = new URL(metadata.authorization_endpoint);
   url.searchParams.set("response_type", "code");
@@ -105,6 +162,7 @@ export async function buildOidcAuthorizationUrl(config: OidcConfig): Promise<str
   url.searchParams.set("redirect_uri", config.redirectUri);
   url.searchParams.set("scope", config.scopes);
   url.searchParams.set("state", state);
+  url.searchParams.set("nonce", nonce);
   url.searchParams.set("code_challenge", codeChallenge);
   url.searchParams.set("code_challenge_method", "S256");
   if (config.audience) {
@@ -115,8 +173,17 @@ export async function buildOidcAuthorizationUrl(config: OidcConfig): Promise<str
 
 export async function exchangeOidcCallbackCode(
   config: OidcConfig,
-  searchParams: URLSearchParams
+  searchParams: URLSearchParams,
+  nowMs: number = Date.now()
 ): Promise<string> {
+  const expectedState = sessionStorage.getItem(OIDC_STATE_KEY);
+  const codeVerifier = sessionStorage.getItem(OIDC_VERIFIER_KEY);
+  const expectedNonce = sessionStorage.getItem(OIDC_NONCE_KEY);
+  const issuedAtRaw = sessionStorage.getItem(OIDC_ISSUED_AT_KEY);
+
+  // Consume single-use OIDC transaction artifacts immediately to block replay.
+  clearPendingOidcTransaction();
+
   const errorParam = searchParams.get("error");
   if (errorParam) {
     const desc = searchParams.get("error_description") || errorParam;
@@ -125,17 +192,16 @@ export async function exchangeOidcCallbackCode(
 
   const code = searchParams.get("code");
   const returnedState = searchParams.get("state");
-  const expectedState = sessionStorage.getItem(OIDC_STATE_KEY);
-  const codeVerifier = sessionStorage.getItem(OIDC_VERIFIER_KEY);
-
-  sessionStorage.removeItem(OIDC_STATE_KEY);
-  sessionStorage.removeItem(OIDC_VERIFIER_KEY);
 
   if (!code || !returnedState || !expectedState || returnedState !== expectedState) {
     throw new Error("Invalid OIDC state parameter; restart sign-in.");
   }
-  if (!codeVerifier) {
-    throw new Error("Missing PKCE code verifier; restart sign-in.");
+  if (!codeVerifier || !expectedNonce) {
+    throw new Error("Missing PKCE verifier or nonce; restart sign-in.");
+  }
+  const issuedAtMs = Number(issuedAtRaw || "0");
+  if (!Number.isFinite(issuedAtMs) || nowMs - issuedAtMs > OIDC_MAX_AUTH_AGE_MS || nowMs < issuedAtMs) {
+    throw new Error("Expired OIDC sign-in attempt; restart sign-in.");
   }
 
   const metadata = await discoverOidcMetadata(config.authority);
@@ -157,9 +223,33 @@ export async function exchangeOidcCallbackCode(
   }
 
   const tokenData = (await resp.json()) as OidcTokenResponse;
+  if (config.scopes.split(/\s+/).includes("openid")) {
+    if (!tokenData.id_token) {
+      throw new Error("OIDC token response missing required id_token.");
+    }
+    const claims = decodeJwtPayloadUnsafeForNonceCheck(tokenData.id_token);
+    if (claims.nonce !== expectedNonce) {
+      throw new Error("OIDC ID token nonce mismatch; restart sign-in.");
+    }
+  }
   const bearer = tokenData.access_token || tokenData.id_token;
   if (!bearer) {
     throw new Error("OIDC token endpoint did not return a bearer token.");
   }
   return bearer;
+}
+
+export function buildSafeOidcLogoutUrl(
+  endSessionEndpoint: string,
+  postLogoutRedirectUri: string,
+  allowedOrigin: string
+): string {
+  const safeEndpoint = assertSafeOidcUrl(endSessionEndpoint, "end session endpoint");
+  const safePostLogout = assertSafeOidcUrl(postLogoutRedirectUri, "post-logout redirect URI");
+  if (new URL(safePostLogout).origin !== new URL(allowedOrigin).origin) {
+    throw new Error("Unsafe cross-origin post-logout redirect rejected.");
+  }
+  const url = new URL(safeEndpoint);
+  url.searchParams.set("post_logout_redirect_uri", safePostLogout);
+  return url.toString();
 }

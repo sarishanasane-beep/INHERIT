@@ -29,6 +29,7 @@ class AuthUser(BaseModel):
     display_name: str
     issuer: str | None = None
     email_verified: bool = True
+    nonce: str | None = None
 
 
 def build_external_subject(auth_user: AuthUser) -> str:
@@ -122,7 +123,7 @@ class OIDCJwksAuthProvider(AuthProvider):
         self._issuer = settings.auth_issuer or None
         self._audience = settings.auth_audience or None
 
-    def verify_token(self, token: str) -> AuthUser:
+    def verify_token(self, token: str, *, expected_nonce: str | None = None) -> AuthUser:
         try:
             signing_key = self._jwk_client.get_signing_key_from_jwt(token)
             options = {
@@ -146,6 +147,9 @@ class OIDCJwksAuthProvider(AuthProvider):
         subject = str(payload.get("sub", "")).strip()
         email = str(payload.get("email", "")).strip().lower()
         display_name = str(payload.get("name", "")).strip() or email or subject
+        token_nonce = str(payload.get("nonce", "")).strip() or None
+        if expected_nonce is not None and token_nonce != expected_nonce:
+            raise AuthError("Managed token nonce validation failed.")
         raw_verified = payload.get("email_verified")
         if raw_verified is False or str(raw_verified).lower() == "false":
             raise AuthError("Verified email is required for managed sign-in.")
@@ -158,6 +162,7 @@ class OIDCJwksAuthProvider(AuthProvider):
             display_name=display_name,
             issuer=issuer,
             email_verified=True,
+            nonce=token_nonce,
         )
 
 

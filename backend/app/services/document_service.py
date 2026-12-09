@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
-from sqlalchemy import select
-from sqlalchemy.orm import Session
+import hashlib
 import logging
 
+from sqlalchemy import select
+from sqlalchemy.orm import Session
+
 from backend.app.core.config import get_settings
-from backend.app.core.errors import AppError, ForbiddenError, ValidationDomainError
+from backend.app.core.errors import AppError, ConflictError, ForbiddenError, ValidationDomainError
 from backend.app.core.metrics import metrics_registry
 from backend.app.db.base import utc_now
 from backend.app.integrations.storage import ObjectStorage, S3ObjectStorage
@@ -25,6 +27,32 @@ from backend.app.security.uploads import (
 from backend.app.services.audit import record_audit_log
 
 logger = logging.getLogger("inherit.documents")
+
+ALLOWED_SCAN_TRANSITIONS: dict[str, set[str]] = {
+    "pending_scan": {"scanning"},
+    "scanning": {"clean", "infected", "scan_failed"},
+    "scan_failed": {"scanning"},
+    "infected": set(),
+    "clean": set(),
+}
+
+
+def validate_scan_transition(
+    current_status: str,
+    target_status: str,
+    *,
+    is_retry: bool = False,
+) -> None:
+    """Enforce the malware scan state machine; infected is terminal and retries must be explicit."""
+    allowed = ALLOWED_SCAN_TRANSITIONS.get(current_status, set())
+    if target_status not in allowed:
+        raise ConflictError(
+            f"Illegal malware scan state transition from '{current_status}' to '{target_status}'."
+        )
+    if current_status == "scan_failed" and target_status == "scanning" and not is_retry:
+        raise ConflictError(
+            "Transition from 'scan_failed' to 'scanning' requires an explicit retry action."
+        )
 
 
 def upload_project_document(
@@ -59,6 +87,7 @@ def upload_project_document(
         scan_status = "pending_scan"
         scan_engine: str | None = None
         scan_signature: str | None = None
+        scan_checksum: str | None = None
         scan_checked_at = None
     else:
         active_scanner = scanner or build_malware_scanner(settings)
@@ -129,6 +158,7 @@ def upload_project_document(
         scan_status = "clean"
         scan_engine = scan_result.engine
         scan_signature = None
+        scan_checksum = checksum
 
     storage.put_bytes(organization_id, storage_key, data)
     try:
@@ -156,6 +186,7 @@ def upload_project_document(
             doc.scan_status = scan_status
             doc.scan_engine = scan_engine
             doc.scan_signature = scan_signature
+            doc.scan_checksum = scan_checksum
             doc.scan_checked_at = scan_checked_at
         else:
             doc = Document(
@@ -174,6 +205,7 @@ def upload_project_document(
                 scan_status=scan_status,
                 scan_engine=scan_engine,
                 scan_signature=scan_signature,
+                scan_checksum=scan_checksum,
                 scan_checked_at=scan_checked_at,
             )
             db.add(doc)
@@ -193,6 +225,7 @@ def upload_project_document(
             scan_status=scan_status,
             scan_engine=scan_engine,
             scan_signature=scan_signature,
+            scan_checksum=scan_checksum,
             scan_checked_at=scan_checked_at,
         )
         db.add(version)
@@ -246,7 +279,7 @@ def _assert_document_clean(
     organization_id: str,
     project_id: str,
 ) -> DocumentVersion | None:
-    """Enforce fail-closed malware scan gate before download or signed-URL issuance."""
+    """Enforce fail-closed malware scan gate AND digest match before download or URL signing."""
     current_ver = db.scalar(
         select(DocumentVersion).where(
             DocumentVersion.organization_id == organization_id,
@@ -261,6 +294,16 @@ def _assert_document_clean(
         raise ForbiddenError(
             f"Document download is blocked because malware scan_status is '{status_label}'."
         )
+    if not doc.scan_checksum or doc.scan_checksum != doc.checksum:
+        raise ForbiddenError(
+            "Document download is blocked because scan checksum does not match stored content."
+        )
+    if current_ver is not None and (
+        not current_ver.scan_checksum or current_ver.scan_checksum != current_ver.checksum
+    ):
+        raise ForbiddenError(
+            "Document download is blocked because current version scan digest is invalid or stale."
+        )
     return current_ver
 
 
@@ -274,8 +317,9 @@ def run_document_version_scan(
     *,
     scanner: MalwareScanner,
     actor_user_id: str,
+    is_retry: bool = False,
 ) -> DocumentVersion:
-    """Scan a quarantined DocumentVersion through pending_scan -> scanning -> final state."""
+    """Scan a quarantined DocumentVersion enforcing strict transitions and digest binding."""
     doc = get_scoped_or_404(
         db, Document, document_id, organization_id, project_id, "Document not found."
     )
@@ -290,24 +334,47 @@ def run_document_version_scan(
     if version is None:
         raise ValidationDomainError("Document version not found.")
 
+    validate_scan_transition(version.scan_status, "scanning", is_retry=is_retry)
     version.scan_status = "scanning"
+    version.scan_checksum = None
     if doc.current_version == version.version_number:
         doc.scan_status = "scanning"
+        doc.scan_checksum = None
     db.flush()
 
     raw_bytes = storage.get_bytes(organization_id, version.storage_key)
+    actual_checksum = hashlib.sha256(raw_bytes).hexdigest()
+    if actual_checksum != version.checksum:
+        version.scan_status = "scan_failed"
+        version.scan_engine = "integrity_check"
+        version.scan_signature = "checksum_mismatch"
+        version.scan_checksum = None
+        version.scan_checked_at = utc_now()
+        if doc.current_version == version.version_number:
+            doc.scan_status = "scan_failed"
+            doc.scan_engine = "integrity_check"
+            doc.scan_signature = "checksum_mismatch"
+            doc.scan_checksum = None
+            doc.scan_checked_at = version.scan_checked_at
+            doc.processing_status = "quarantined_scan_failed"
+        db.flush()
+        raise ConflictError("Stored object digest does not match recorded document version checksum.")
+
     ext = "." + version.storage_key.rsplit(".", 1)[-1].lower() if "." in version.storage_key else ""
     result = run_malware_scan(scanner, raw_bytes, ext)
     checked_at = utc_now()
+    validate_scan_transition("scanning", result.status)
 
     version.scan_status = result.status
     version.scan_engine = result.engine
     version.scan_signature = result.signature
+    version.scan_checksum = actual_checksum if result.status == "clean" else None
     version.scan_checked_at = checked_at
     if doc.current_version == version.version_number:
         doc.scan_status = result.status
         doc.scan_engine = result.engine
         doc.scan_signature = result.signature
+        doc.scan_checksum = version.scan_checksum
         doc.scan_checked_at = checked_at
 
     if result.status == "clean":

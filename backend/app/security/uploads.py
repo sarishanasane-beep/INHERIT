@@ -96,16 +96,20 @@ class ClamAVMalwareScanner:
         port: int = 3310,
         timeout_seconds: float = 10.0,
         chunk_size: int = 65536,
+        max_scan_bytes: int = 25 * 1024 * 1024,
     ) -> None:
         clean_host = host.strip()
         if not clean_host:
             raise ValueError("ClamAVMalwareScanner requires a non-empty host.")
         if port < 1 or port > 65535:
             raise ValueError("ClamAV port must be between 1 and 65535.")
+        if max_scan_bytes < 1:
+            raise ValueError("ClamAV max_scan_bytes must be positive.")
         self._host = clean_host
         self._port = port
         self._timeout_seconds = timeout_seconds
         self._chunk_size = chunk_size
+        self._max_scan_bytes = max_scan_bytes
 
     def _communicate_instream(self, content: bytes) -> str:
         with socket.create_connection((self._host, self._port), timeout=self._timeout_seconds) as sock:
@@ -116,17 +120,31 @@ class ClamAVMalwareScanner:
                 sock.sendall(struct.pack("!I", len(chunk)) + chunk)
             sock.sendall(b"\x00\x00\x00\x00")
             chunks: list[bytes] = []
-            while True:
-                part = sock.recv(4096)
+            total_reply = 0
+            while total_reply < 4096:
+                part = sock.recv(1024)
                 if not part:
                     break
                 chunks.append(part)
+                total_reply += len(part)
                 if b"\x00" in part or b"\n" in part:
                     break
-            return b"".join(chunks).rstrip(b"\x00\r\n ").decode("utf-8", errors="replace")
+            return b"".join(chunks)[:4096].rstrip(b"\x00\r\n ").decode("utf-8", errors="replace")
 
     def scan_payload(self, content: bytes, extension: str) -> ScanResult:
         _ = extension
+        if len(content) == 0:
+            return ScanResult(
+                status="scan_failed",
+                engine="clamav",
+                detail="Cannot malware-scan empty payload.",
+            )
+        if len(content) > self._max_scan_bytes:
+            return ScanResult(
+                status="scan_failed",
+                engine="clamav",
+                detail=f"Payload exceeds maximum ClamAV scan buffer ({self._max_scan_bytes} bytes).",
+            )
         try:
             reply = self._communicate_instream(content).strip()
         except OSError as exc:

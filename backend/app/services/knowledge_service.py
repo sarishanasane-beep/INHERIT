@@ -111,7 +111,11 @@ async def extract_claims_from_source(
                 Document.id == source_model.external_ref,
             )
         )
-        if linked_doc is not None and linked_doc.scan_status != "clean":
+        if linked_doc is not None and (
+            linked_doc.scan_status != "clean"
+            or not linked_doc.scan_checksum
+            or linked_doc.scan_checksum != linked_doc.checksum
+        ):
             raise ConflictError(
                 f"AI knowledge extraction is blocked because source document scan_status is '{linked_doc.scan_status}'."
             )

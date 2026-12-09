@@ -54,6 +54,7 @@ class Document(Base, UUIDPrimaryKeyMixin, TimestampMixin, OrganizationOwnedMixin
     )
     scan_engine: Mapped[str | None] = mapped_column(String(64), nullable=True)
     scan_signature: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    scan_checksum: Mapped[str | None] = mapped_column(String(128), nullable=True)
     scan_checked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
 
@@ -87,6 +88,7 @@ class DocumentVersion(Base, UUIDPrimaryKeyMixin, TimestampMixin, OrganizationOwn
     )
     scan_engine: Mapped[str | None] = mapped_column(String(64), nullable=True)
     scan_signature: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    scan_checksum: Mapped[str | None] = mapped_column(String(128), nullable=True)
     scan_checked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
 

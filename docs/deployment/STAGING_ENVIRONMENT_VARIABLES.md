@@ -40,6 +40,8 @@
 | `ALLOW_STAGING_MOCK_AI` | No | Optional | `false` | Explicit staging non-AI verification flag only |
 | `ALLOW_DEV_AI_PROVIDER` | No | **Must remain `false`** | `false` | Dev BharatCode adapter remains disabled in staging/production |
 | `AI_DAILY_TOKEN_LIMIT_PER_ORG` | No | Optional | `100000` | Per-organization daily token quota default |
+| `METRICS_AUTH_TOKEN` | **Yes** | Recommended (`or` operator list) | `""` | Dedicated scraper secret (`X-Metrics-Token` / Bearer) protecting `/api/v1/metrics` |
+| `METRICS_OPERATOR_SUBJECTS` | No | Optional (`or` token) | `""` | Comma-separated canonical `external_subject` allowlist permitted to read `/api/v1/metrics` |
 
 ---
 

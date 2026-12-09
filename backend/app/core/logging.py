@@ -21,6 +21,7 @@ _SENSITIVE_KEYS = {
     "authorization",
     "bharatcode_api_key",
     "auth_jwt_secret",
+    "metrics_auth_token",
     "database_url",
     "test_database_url",
     "signed_url",

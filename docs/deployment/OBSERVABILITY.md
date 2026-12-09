@@ -18,7 +18,10 @@
 
 - **`GET /api/v1/health`** — Lightweight container liveness probe (`{"status": "ok"}`).
 - **`GET /api/v1/ready`** — DB connectivity check (`SELECT 1`), worker mode, and AI provider readiness; returns `503` if PostgreSQL is unreachable.
-- **`GET /api/v1/metrics`** ([metrics.py](file:///D:/Projects/INHERIT/backend/app/core/metrics.py), [core_routes.py](file:///D:/Projects/INHERIT/backend/app/api/v1/core_routes.py)) — Exposes aggregate process counters with **zero tenant IDs, emails, or secrets**:
+- **`GET /api/v1/metrics`** ([metrics.py](file:///D:/Projects/INHERIT/backend/app/core/metrics.py), [core_routes.py](file:///D:/Projects/INHERIT/backend/app/api/v1/core_routes.py)) — **Protected endpoint** requiring EITHER:
+  1. `X-Metrics-Token` (or `Authorization: Bearer <token>`) matching `METRICS_AUTH_TOKEN` via constant-time `hmac.compare_digest`, **OR**
+  2. An authenticated `User` whose `User.external_subject` (`f"{issuer}|{sub}"` in OIDC mode) is explicitly listed in `METRICS_OPERATOR_SUBJECTS`.
+  Anonymous callers receive HTTP `401` and ordinary project/organization members receive HTTP `403`. Returns aggregate counters with **zero tenant IDs, emails, or secrets**:
   - `http_requests_total`, `http_5xx_total`, `http_latency_avg_ms`
   - `http_rate_limited_total`, `auth_failures_total`
   - `db_readiness_failures_total`, `storage_errors_total`
