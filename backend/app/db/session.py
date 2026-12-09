@@ -2,13 +2,54 @@
 
 from __future__ import annotations
 
+import os
 from collections.abc import Generator
 from contextlib import contextmanager
+from urllib.parse import urlparse
 
 from sqlalchemy import Engine, create_engine, event, text
 from sqlalchemy.orm import Session, sessionmaker
 
 from backend.app.core.config import get_settings
+
+
+def resolve_postgresql_test_url(
+    test_database_url: str | None = None,
+    require_pg_rls: bool | None = None,
+) -> str | None:
+    """Resolve and validate the live PostgreSQL test URL without cached bypasses.
+
+    Reads TEST_DATABASE_URL / TEST_POSTGRES_URL and INHERIT_REQUIRE_PG_RLS dynamically
+    from the environment unless explicitly injected, so cached Settings cannot mask
+    missing or non-PostgreSQL configurations.
+    """
+    raw_url = (
+        test_database_url
+        if test_database_url is not None
+        else (os.getenv("TEST_DATABASE_URL") or os.getenv("TEST_POSTGRES_URL") or "")
+    ).strip()
+    required = (
+        require_pg_rls
+        if require_pg_rls is not None
+        else (os.getenv("INHERIT_REQUIRE_PG_RLS") == "1")
+    )
+
+    if not raw_url:
+        if required:
+            raise ValueError(
+                "INHERIT_REQUIRE_PG_RLS=1 requires TEST_DATABASE_URL to point to a PostgreSQL 15+ database."
+            )
+        return None
+
+    parsed = urlparse(raw_url)
+    scheme = parsed.scheme.lower()
+    if not (scheme == "postgresql" or scheme.startswith("postgresql+")):
+        raise ValueError(
+            f"Live PostgreSQL RLS verification requires a PostgreSQL URL (got scheme '{scheme or '<none>'}')."
+        )
+    if not parsed.hostname or not parsed.path.lstrip("/"):
+        raise ValueError("Invalid PostgreSQL TEST_DATABASE_URL: hostname and database name are required.")
+    return raw_url
 
 
 def create_db_engine(database_url: str | None = None) -> Engine:

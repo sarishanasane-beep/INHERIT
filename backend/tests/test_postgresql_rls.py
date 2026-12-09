@@ -10,6 +10,7 @@ import os
 import subprocess
 import sys
 import tempfile
+import uuid
 from pathlib import Path
 from urllib.parse import urlparse, urlunparse
 
@@ -19,13 +20,15 @@ from sqlalchemy import create_engine, text
 from sqlalchemy.exc import DBAPIError, IntegrityError
 from sqlalchemy.orm import sessionmaker
 
-from backend.app.core.config import Settings
-from backend.app.db.session import clear_tenant_context, set_tenant_context, set_user_context
+from backend.app.core.config import Settings, get_settings
+from backend.app.db.session import (
+    clear_tenant_context,
+    resolve_postgresql_test_url,
+    set_tenant_context,
+    set_user_context,
+)
 from backend.app.main import create_app
 from worker.runner import enqueue_tenant_job, process_single_job
-
-TEST_POSTGRES_URL = os.getenv("TEST_DATABASE_URL") or os.getenv("TEST_POSTGRES_URL") or ""
-IS_PG_CONFIGURED = TEST_POSTGRES_URL.startswith("postgresql")
 
 TENANT_TABLES = (
     "organization_members",
@@ -93,29 +96,57 @@ def test_offline_postgresql_migration_sql_contains_rls_and_fks() -> None:
 
 
 def test_require_pg_rls_rejects_missing_or_sqlite_url(monkeypatch) -> None:
-    """INHERIT_REQUIRE_PG_RLS=1 must fail closed when URL is missing or non-PostgreSQL."""
+    """INHERIT_REQUIRE_PG_RLS=1 must fail closed when URL is missing, SQLite, invalid, or cached."""
+    # 1. Pure validation layer rejects missing, SQLite, non-PG, and invalid PG URLs
+    with pytest.raises(ValueError, match="INHERIT_REQUIRE_PG_RLS=1 requires TEST_DATABASE_URL"):
+        resolve_postgresql_test_url(test_database_url="", require_pg_rls=True)
+    with pytest.raises(ValueError, match="PostgreSQL URL"):
+        resolve_postgresql_test_url(test_database_url="sqlite:///./local.db", require_pg_rls=True)
+    with pytest.raises(ValueError, match="PostgreSQL URL"):
+        resolve_postgresql_test_url(test_database_url="mysql://user:pass@localhost:3306/db", require_pg_rls=True)
+    with pytest.raises(ValueError, match="Invalid PostgreSQL TEST_DATABASE_URL"):
+        resolve_postgresql_test_url(test_database_url="postgresql:///nohost", require_pg_rls=True)
+
+    # 2. Pure validation layer accepts valid PostgreSQL URL format
+    valid_pg = "postgresql+psycopg://postgres:postgres@localhost:5432/inherit_test"
+    assert resolve_postgresql_test_url(test_database_url=valid_pg, require_pg_rls=True) == valid_pg
+
+    # 3. Cached get_settings() must NOT allow invalid env to silently pass when TEST_DATABASE_URL is cleared
+    get_settings.cache_clear()
+    monkeypatch.setenv("TEST_POSTGRES_URL", valid_pg)
+    cached = get_settings()
+    assert cached.test_postgres_url == valid_pg
+
+    monkeypatch.delenv("TEST_DATABASE_URL", raising=False)
+    monkeypatch.delenv("TEST_POSTGRES_URL", raising=False)
     monkeypatch.setenv("INHERIT_REQUIRE_PG_RLS", "1")
-    monkeypatch.setattr("backend.tests.test_postgresql_rls.IS_PG_CONFIGURED", False)
     with pytest.raises(pytest.fail.Exception, match="INHERIT_REQUIRE_PG_RLS=1 requires TEST_DATABASE_URL"):
         test_live_postgresql_rls_non_superuser_isolation()
+
+    # 4. SQLite URL in env also causes live test entrypoint to fail closed when CI flag is set
+    monkeypatch.setenv("TEST_DATABASE_URL", "sqlite:///./forbidden_fallback.db")
+    with pytest.raises(pytest.fail.Exception, match="PostgreSQL URL"):
+        test_live_postgresql_rls_non_superuser_isolation()
+    get_settings.cache_clear()
 
 
 def test_live_postgresql_rls_non_superuser_isolation() -> None:
     """Verify migrations, NOBYPASSRLS enforcement across domain tables, pooling, API, and worker."""
-    if not IS_PG_CONFIGURED:
-        if os.getenv("INHERIT_REQUIRE_PG_RLS") == "1":
-            pytest.fail(
-                "INHERIT_REQUIRE_PG_RLS=1 requires TEST_DATABASE_URL to point to a PostgreSQL 15+ database."
-            )
+    try:
+        test_postgres_url = resolve_postgresql_test_url()
+    except ValueError as exc:
+        pytest.fail(str(exc))
+    if test_postgres_url is None:
         pytest.skip("TEST_DATABASE_URL not set: live PostgreSQL RLS verification requires PostgreSQL 15+.")
+
     # 1. Run Alembic migrations against dedicated PostgreSQL test DB (fresh -> head -> downgrade 0003 -> head)
     env = dict(os.environ)
-    env["DATABASE_URL"] = TEST_POSTGRES_URL
+    env["DATABASE_URL"] = test_postgres_url
     subprocess.run([sys.executable, "-m", "alembic", "upgrade", "head"], env=env, check=True)
     subprocess.run([sys.executable, "-m", "alembic", "downgrade", "20261209_0003"], env=env, check=True)
     subprocess.run([sys.executable, "-m", "alembic", "upgrade", "head"], env=env, check=True)
 
-    admin_engine = create_engine(TEST_POSTGRES_URL, pool_pre_ping=True)
+    admin_engine = create_engine(test_postgres_url, pool_pre_ping=True)
     with admin_engine.begin() as conn:
         # Ensure non-superuser, NOBYPASSRLS application role exists for true RLS verification
         conn.execute(
@@ -174,7 +205,7 @@ def test_live_postgresql_rls_non_superuser_isolation() -> None:
             )
         )
 
-    parsed = urlparse(TEST_POSTGRES_URL)
+    parsed = urlparse(test_postgres_url)
     netloc = f"inherit_app_rls_test:inherit_rls_test_pw@{parsed.hostname}"
     if parsed.port:
         netloc += f":{parsed.port}"
@@ -192,8 +223,10 @@ def test_live_postgresql_rls_non_superuser_isolation() -> None:
             )
         ).one()
         assert cur_user == "inherit_app_rls_test"
+        assert cur_user != "postgres"
         assert is_super is False
         assert has_bypass is False
+        print(f"PG_APP_ROLE=({cur_user}, rolsuper={is_super}, rolbypassrls={has_bypass})")
 
     # Populate domain rows in Org A and Org B using transaction-local tenant contexts
     with SessionLocal() as db:
@@ -387,6 +420,7 @@ def test_live_postgresql_rls_non_superuser_isolation() -> None:
         db.rollback()
 
     # Matrix check 6: Full FastAPI (uncommitted flush + audit/notif + private AI) & Worker under NOBYPASSRLS
+    run_tag = uuid.uuid4().hex[:12]
     with tempfile.TemporaryDirectory() as tmp:
         cfg = Settings(
             inherit_env="test",
@@ -397,79 +431,87 @@ def test_live_postgresql_rls_non_superuser_isolation() -> None:
             ai_provider_mode="mock",
         )
         pg_app = create_app(cfg, init_sqlite_schema=False)
+        # Prove FastAPI app's own SQLAlchemy engine runs as the restricted NOBYPASSRLS role
+        with pg_app.state.session_factory() as verify_db:
+            api_user, api_super, api_bypass = verify_db.execute(
+                text(
+                    "SELECT current_user, rolsuper, rolbypassrls FROM pg_roles WHERE rolname = current_user"
+                )
+            ).one()
+            assert api_user == "inherit_app_rls_test"
+            assert api_super is False
+            assert api_bypass is False
+
         pg_client = TestClient(pg_app)
 
         login_resp = pg_client.post(
             "/api/v1/auth/dev-login",
-            json={"email": "pguser@example.com", "display_name": "PG User"},
+            json={"email": f"pguser-{run_tag}@example.com", "display_name": "PG User"},
         )
-        assert login_resp.status_code == 200
+        assert login_resp.status_code == 200, login_resp.text
         pguser_id = login_resp.json()["user_id"]
         hdrs = {"Authorization": f"Bearer {login_resp.json()['access_token']}"}
 
+        member2_email = f"pgmember2-{run_tag}@example.com"
         login2 = pg_client.post(
             "/api/v1/auth/dev-login",
-            json={"email": "pgmember2@example.com", "display_name": "PG Member Two"},
+            json={"email": member2_email, "display_name": "PG Member Two"},
         )
-        assert login2.status_code == 200
+        assert login2.status_code == 200, login2.text
         pgmember2_id = login2.json()["user_id"]
         hdrs2 = {"Authorization": f"Bearer {login2.json()['access_token']}"}
 
         # Org B user must never read PG Live Org's project
         login_b = pg_client.post(
             "/api/v1/auth/dev-login",
-            json={"email": "pgother@example.com", "display_name": "PG Other Org"},
+            json={"email": f"pgother-{run_tag}@example.com", "display_name": "PG Other Org"},
         )
-        assert login_b.status_code == 200
+        assert login_b.status_code == 200, login_b.text
         hdrs_b = {"Authorization": f"Bearer {login_b.json()['access_token']}"}
 
         org_resp = pg_client.post(
             "/api/v1/organizations",
-            json={"name": "PG Live Org", "slug": f"pg-live-{os.getpid()}"},
+            json={"name": f"PG Live Org {run_tag}", "slug": f"pg-live-{run_tag}"},
             headers=hdrs,
         )
-        assert org_resp.status_code == 201
+        assert org_resp.status_code == 201, f"status={org_resp.status_code} body={org_resp.text}"
         org_id = org_resp.json()["id"]
         assert any(o["id"] == org_id for o in pg_client.get("/api/v1/organizations", headers=hdrs).json())
 
-        assert (
-            pg_client.post(
-                f"/api/v1/organizations/{org_id}/members",
-                json={"email": "pgmember2@example.com", "role": "org_member"},
-                headers=hdrs,
-            ).status_code
-            == 201
-        )
-        proj_resp = pg_client.post(
-            f"/api/v1/organizations/{org_id}/projects",
-            json={"name": "PG Live Proj", "slug": f"pg-proj-{os.getpid()}"},
+        mem_resp = pg_client.post(
+            f"/api/v1/organizations/{org_id}/members",
+            json={"email": member2_email, "role": "org_member"},
             headers=hdrs,
         )
-        assert proj_resp.status_code == 201
+        assert mem_resp.status_code == 201, f"status={mem_resp.status_code} body={mem_resp.text}"
+        proj_resp = pg_client.post(
+            f"/api/v1/organizations/{org_id}/projects",
+            json={"name": f"PG Live Proj {run_tag}", "slug": f"pg-proj-{run_tag}"},
+            headers=hdrs,
+        )
+        assert proj_resp.status_code == 201, f"status={proj_resp.status_code} body={proj_resp.text}"
         proj_id = proj_resp.json()["id"]
 
-        assert (
-            pg_client.post(
-                f"/api/v1/organizations/{org_id}/projects/{proj_id}/members",
-                json={"user_id": pgmember2_id, "role": "member"},
-                headers=hdrs,
-            ).status_code
-            == 201
+        pm_resp = pg_client.post(
+            f"/api/v1/organizations/{org_id}/projects/{proj_id}/members",
+            json={"user_id": pgmember2_id, "role": "member"},
+            headers=hdrs,
         )
+        assert pm_resp.status_code == 201, f"status={pm_resp.status_code} body={pm_resp.text}"
         # Same-org user notification read & dirty update commit under NOBYPASSRLS
         notifs2 = pg_client.get("/api/v1/notifications", headers=hdrs2)
-        assert notifs2.status_code == 200
-        assert len(notifs2.json()) >= 1
+        assert notifs2.status_code == 200, notifs2.text
+        assert len(notifs2.json()) == 1
         notif_id = notifs2.json()[0]["id"]
         assert pg_client.post(f"/api/v1/notifications/{notif_id}/read", headers=hdrs2).status_code == 200
 
         # Tenant write & cross-org isolation via HTTP
         task_resp = pg_client.post(
             f"/api/v1/organizations/{org_id}/projects/{proj_id}/tasks",
-            json={"title": "PG Task", "description": "Persisted under NOBYPASSRLS"},
+            json={"title": f"PG Task {run_tag}", "description": "Persisted under NOBYPASSRLS"},
             headers=hdrs,
         )
-        assert task_resp.status_code == 201
+        assert task_resp.status_code == 201, task_resp.text
         assert (
             pg_client.get(
                 f"/api/v1/organizations/{org_id}/projects/{proj_id}/tasks", headers=hdrs_b
@@ -483,7 +525,7 @@ def test_live_postgresql_rls_non_superuser_isolation() -> None:
             json={"question": "What does PG Task persist?"},
             headers=hdrs,
         )
-        assert ask_resp.status_code == 201
+        assert ask_resp.status_code == 201, ask_resp.text
         convo_id = ask_resp.json()["conversation_id"]
         assert (
             pg_client.get(
@@ -499,7 +541,7 @@ def test_live_postgresql_rls_non_superuser_isolation() -> None:
             files={"file": ("pg_spec.md", b"PostgreSQL RLS uses transaction-local GUCs.", "text/markdown")},
             headers=hdrs,
         )
-        assert up_resp.status_code == 201
+        assert up_resp.status_code == 201, up_resp.text
         sources = pg_client.get(
             f"/api/v1/organizations/{org_id}/projects/{proj_id}/knowledge/sources", headers=hdrs
         ).json()
@@ -514,7 +556,7 @@ def test_live_postgresql_rls_non_superuser_isolation() -> None:
                 "extract_source_knowledge",
                 {"actor_user_id": pguser_id, "source_id": source_id},
                 project_id=proj_id,
-                idempotency_key="pg-rls-job",
+                idempotency_key=f"pg-rls-job-{run_tag}",
             )
             db.commit()
             job_id = job.id
@@ -522,3 +564,5 @@ def test_live_postgresql_rls_non_superuser_isolation() -> None:
         assert process_single_job(sf_pg, job_id, "org-rls-b") == "not_found"
         assert process_single_job(sf_pg, job_id, org_id) == "succeeded"
         pg_app.state.engine.dispose()
+        app_engine.dispose()
+        admin_engine.dispose()
