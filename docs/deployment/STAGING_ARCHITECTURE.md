@@ -1,7 +1,7 @@
 # INHERIT — Controlled Staging Architecture Design
 
 > [!IMPORTANT]
-> This architecture is a **minimal single-region staging blueprint** designed to close external release gates G1–G5 without introducing Kubernetes, microservices, or unnecessary operational complexity. **No cloud resources have been provisioned or purchased.** Pricing estimates must be confirmed against current provider billing pages before provisioning.
+> This architecture is a **minimal single-region staging blueprint** designed to close external release gates G1–G5 without introducing Kubernetes, microservices, or unnecessary operational complexity. **No cloud resources have been provisioned or purchased.** Compare candidate hosts in [HOSTING_PROVIDER_COMPARISON.md](file:///D:/Projects/INHERIT/docs/deployment/HOSTING_PROVIDER_COMPARISON.md) and confirm current provider pricing before provisioning.
 
 ---
 
@@ -9,66 +9,62 @@
 
 ```mermaid
 flowchart TB
-    User["Pilot User Browser (HTTPS)"] -->|"TLS 1.2+ / SPA Assets"| WebHost["Static Frontend Hosting (Vite SPA)"]
-    User -->|"OIDC PKCE Login / JWKS"| OIDC["Managed OIDC Identity Provider (Clerk / Auth0 / Supabase Auth)"]
-    User -->|"REST API + Bearer JWT (HTTPS)"| API["FastAPI Backend Service (create_app)"]
+    User["Pilot User Browser (HTTPS)"] -->|"TLS 1.2+ / Static Assets"| WebHost["Frontend Container / Static CDN (Nginx SPA)"]
+    User -->|"OIDC Authorization Code + PKCE"| OIDC["Managed OIDC IdP (Auth0 / Clerk / OIDC)"]
+    User -->|"REST API + Bearer JWT (HTTPS)"| API["FastAPI Backend Container (Dockerfile.backend)"]
 
-    API -->|"Fetch Public Keys (JWKS)"| OIDC
-    API -->|"Transaction-Local RLS GUCs + SQL (psycopg + SSL)"| PG["Managed PostgreSQL 16 (NOSUPERUSER NOBYPASSRLS Role)"]
-    API -->|"Encrypted Put/Get/Delete + Signed Adapter"| Bucket["Private Object Storage Bucket (S3 / R2, KMS AES-256)"]
-    API -->|"Pre-Storage Scan"| AV["Malware Scanner (ClamAV Sidecar / Managed Scan)"]
+    API -->|"Fetch JWKS Public Keys"| OIDC
+    API -->|"Pooled SSL + statement_timeout + RLS GUCs"| PG["Managed PostgreSQL 16 (NOSUPERUSER NOBYPASSRLS Role)"]
+    API -->|"INSTREAM Scan (:3310 private network)"| AV["ClamAV Container (clamd)"]
+    API -->|"Encrypted Put/Get/Delete + Presigned URL (<=120s)"| Bucket["Private S3 / R2 Bucket (SSE-KMS / AES256)"]
     API -->|"Optional: Public GitHub Only (SSRF Guarded)"| GitHub["api.github.com (Public Repos Only)"]
     API -->|"Gated by Contract & Quota"| AI["Verified External AI Provider"]
 
-    Worker["Background Worker Process (worker/runner.py)"] -->|"tenant_transaction RLS + Job Queue"| PG
+    Worker["Worker Container (python -m worker.runner)"] -->|"Per-Tenant Poll + tenant_transaction RLS"| PG
     Worker -->|"Verified Extraction Inference"| AI
-    PG -.->|"WAL PITR + pg_dump Snapshots"| Backups["Isolated Backup Storage + Versioning"]
-    Bucket -.->|"Object Versioning Replication"| Backups
+    PG -.->|"WAL PITR + Encrypted pg_dump"| Backups["Isolated Backup Storage + Versioning"]
+    Bucket -.->|"Bucket Versioning + Lifecycle Retention"| Backups
 ```
 
 ---
 
 ## 2. Minimal Staging Components & Responsibilities
 
-| Component | Recommended Minimal Topology | Low-Cost Staging Candidates (Verify Current Pricing) | Responsibility |
+| Component | Artifact / Entrypoint | Recommended Topology | Responsibility |
 | --- | --- | --- | --- |
-| **Frontend Hosting** | Single static CDN deployment (`frontend/dist`) | Cloudflare Pages / Vercel / Netlify static tier *(confirm current pricing)* | Serves built React + Vite SPA over HTTPS with CSP and SPA fallback routing |
-| **Backend API Hosting** | Single container/web service (`uvicorn backend.app.main:create_app --factory`) | Railway / Render / Fly.io single web instance *(confirm current pricing)* | Enforces JWT auth, RBAC, upload validation, SSRF checks, rate limits, and tenant-scoped API routes |
-| **Background Worker** | Single co-located worker service (`worker/runner.py`) | Dedicated worker process on same platform as API *(confirm current pricing)* | Executes async `background_jobs` under `tenant_transaction`, bounded retries, and active member checks |
-| **Managed PostgreSQL 16** | Single managed PG 16 instance (`sslmode=require`) + PITR | Neon / Supabase / RDS / Render PostgreSQL 16 *(confirm current pricing)* | Stores multi-tenant state with Alembic schema (`0001`–`0004`), composite FKs, and `FORCE ROW LEVEL SECURITY` |
-| **Managed OIDC Identity** | Hosted OIDC/JWKS tenant | Auth0 / Clerk / Supabase Auth free/dev tier *(confirm current pricing)* | Authenticates users via standard OIDC, signs RS256/ES256 JWTs, rotates keys via JWKS |
-| **Private Object Storage** | Single private versioned bucket + KMS encryption | Cloudflare R2 / AWS S3 private bucket *(confirm current pricing)* | Stores uploaded document binaries keyed by `<organization_id>/<uuid><ext>` |
-| **Malware Scanner** | Single private ClamAV container or bucket scan hook | Self-hosted `clamd` container in private network *(confirm compute cost)* | Scans uploaded payloads before writing to object storage / marking processed |
-| **Logs & Monitoring** | Platform JSON stdout aggregation + health/readiness probes | Managed platform log drain + `/health` & `/ready` checks *(confirm pricing)* | Tracks `request_id`, HTTP `429`/`5xx`, DB readiness, and worker job failures without PII/secrets |
-
-*Non-goals for staging:* No Kubernetes, no service mesh, no multi-region active-active database, no unverified external billing services.
+| **Frontend Hosting** | [frontend/Dockerfile](file:///D:/Projects/INHERIT/frontend/Dockerfile), [nginx.conf](file:///D:/Projects/INHERIT/frontend/nginx.conf) | Single non-root Nginx container or static CDN (`dist/`) | Serves React SPA over HTTPS with security headers, `/auth/callback` fallback, and zero secrets |
+| **Backend API Container** | [Dockerfile.backend](file:///D:/Projects/INHERIT/Dockerfile.backend) (`uvicorn backend.app.main:create_app --factory`) | Single web container (`inherit`, UID `10001`) | Enforces OIDC JWT `(issuer, subject)` mapping, RBAC, malware quarantine checks, SSRF protections, rate limits, and `/metrics` |
+| **Background Worker Container** | [Dockerfile.backend](file:///D:/Projects/INHERIT/Dockerfile.backend) (`python -m worker.runner`) | Dedicated co-located container sharing code & DB | Polls queued `background_jobs` per organization inside `tenant_transaction`, handles `SIGTERM` gracefully |
+| **Managed PostgreSQL 16** | [MANAGED_POSTGRESQL_SETUP.md](file:///D:/Projects/INHERIT/docs/deployment/MANAGED_POSTGRESQL_SETUP.md) | Single managed PG 16 instance (`sslmode=require`) + PITR | Stores all tables (`0001`–`0005` migrations), composite FKs, and `FORCE ROW LEVEL SECURITY` |
+| **Managed OIDC Identity** | [OIDC_STAGING_SETUP.md](file:///D:/Projects/INHERIT/docs/deployment/OIDC_STAGING_SETUP.md) | Hosted OIDC/JWKS tenant | Issues RS256/ES256 JWTs for SPA PKCE clients; backend verifies `iss`, `aud`, `exp`, `nbf`, `sub`, `email_verified` |
+| **Private Object Storage** | [storage.py](file:///D:/Projects/INHERIT/backend/app/integrations/storage.py) (`S3ObjectStorage`) | Single private versioned S3 / R2 bucket | Stores `<organization_id>/<storage_key>` encrypted at rest (`AES256`/`aws:kms`) and issues `<= 300s` presigned URLs |
+| **Malware Scanner** | [uploads.py](file:///D:/Projects/INHERIT/backend/app/security/uploads.py) (`ClamAVMalwareScanner`) | Single private `clamav` container on internal network | Scans uploaded bytes via `INSTREAM` before storage/clean clearance; fails closed (`503`) if unavailable |
+| **Redis** | *(Not provisioned in initial staging)* | Deferred until multi-replica scaling | DB-backed `background_jobs` + single-instance rate limits suffice for single-replica staging |
 
 ---
 
 ## 3. Data Flows, Trust & Tenant Isolation Boundaries
 
-1. **Public Internet -> Frontend & API Edge:**
-   - TLS terminates at platform edge; CORS (`INHERIT_CORS_ORIGINS`) restricts browser origins strictly to the staging SPA origin (no wildcard `*`).
-   - Browser never holds AI API keys, database URLs, or storage bucket credentials.
-2. **Authentication Boundary (`OIDCJwksAuthProvider`):**
-   - Backend accepts only OIDC RS256/ES256 tokens verified against `AUTH_JWKS_URL`, exact `AUTH_ISSUER`, and exact `AUTH_AUDIENCE` with `exp`/`nbf`/`sub`/`email` validation.
-   - `/api/v1/auth/dev-login` returns HTTP `403` when `INHERIT_ENV` is `staging` or `production`.
-3. **Database Tenant Boundary (Defense in Depth):**
-   - Application layer enforces `require_org_member` / `require_project_in_org` / `require_project_member` and sets transaction-local GUCs (`app.current_organization_id` and `app.current_user_id` via `set_config(..., true)`).
-   - PostgreSQL enforces `FORCE ROW LEVEL SECURITY` on all `30` tenant tables under a **`NOSUPERUSER NOBYPASSRLS`** runtime DB role (`migrations` run with a separate owner/admin role only during deploy).
-4. **Object Storage Boundary:**
-   - API never exposes raw filesystem or S3 paths; downloads pass RBAC + DB ownership checks and stream bytes or authorized short-lived downloads.
-5. **Outbound Integration & AI Boundaries:**
-   - GitHub sync validates HTTPS `github.com/<owner>/<repo>`, rejects private/loopback DNS targets, and disables redirects (`follow_redirects=False`).
-   - AI requests keep provider secrets server-side, apply per-org daily token quotas (`ai_daily_token_limit`), and record AI usage metadata per tenant.
+1. **Browser -> SPA & IdP (OIDC + PKCE):**
+   - When `VITE_AUTH_MODE=oidc_pkce`, `LoginPage` disables dev-login completely and redirects via RFC 7636 PKCE (`S256`) + `sessionStorage` state check through `/auth/callback`.
+   - Frontend bundle contains **zero** secrets or private keys.
+2. **Authentication Boundary (`OIDCJwksAuthProvider` + `resolve_or_provision_user`):**
+   - Verifies RS256/ES256 signature via `AUTH_JWKS_URL`, issuer, audience, `exp`, `nbf`, and `email_verified != false`.
+   - Resolves `User` strictly by canonical `f"{issuer}|{sub}"` (`User.external_subject`). Email changes in the IdP update safely without cross-account takeover, and logins never grant organization ownership automatically.
+3. **Database Tenant Boundary (`create_db_engine` + `FORCE ROW LEVEL SECURITY`):**
+   - Runtime connects as `NOSUPERUSER NOBYPASSRLS` (`inherit_app`) with bounded `pool_size`, `connect_timeout`, and `statement_timeout`.
+   - Every tenant transaction binds transaction-local GUCs (`app.current_organization_id`, `app.current_user_id`).
+4. **Upload, Malware Quarantine & S3 Boundary:**
+   - Upload validation verifies extension, MIME, size, and PDF/JSON signatures, then scans via `ClamAVMalwareScanner` before `S3ObjectStorage.put_bytes`.
+   - Non-`clean` documents (`pending_scan`, `scanning`, `infected`, `scan_failed`) are strictly blocked from download (`403`), presigned download URL generation (`403`), and AI extraction (`409`).
+5. **Startup Fail-Closed Guards ([main.py](file:///D:/Projects/INHERIT/backend/app/main.py)):**
+   - Staging/production startup refuses `dev_jwt`, missing OIDC issuer/audience/JWKS, `sqlite`, `STORAGE_BACKEND=local`, empty `S3_BUCKET`, `MALWARE_SCANNER_MODE=dev_noop`, empty `CLAMAV_HOST`, or unapproved `mock` AI mode.
 
 ---
 
-## 4. Secret Management & Failure Modes
+## 4. Operational Failure Modes
 
-- **Secret Storage:** Inject all secrets (`DATABASE_URL`, bucket access keys, AI provider keys) exclusively via platform secret manager env vars — never via committed `.env` files or frontend `VITE_*` variables.
-- **Fail-Closed Startup Guards:** `create_app` refuses to boot in `staging`/`production` if `AUTH_PROVIDER_MODE=dev_jwt`, OIDC issuer/audience/JWKS are blank, `STORAGE_BACKEND=local`, `DATABASE_URL` uses `sqlite`, or `AI_PROVIDER_MODE=mock` (unless staging explicitly sets `ALLOW_STAGING_MOCK_AI=true` for non-AI infra validation).
-- **Primary Failure Modes:**
-  - *IdP/JWKS outage:* `/ready` remains operational for DB diagnostics while protected API requests fail closed (`401`).
-  - *Single-instance rate limiter:* Current sliding-window rate limiter in `backend/app/main.py` (`120 req/min` in staging/prod) is process-local; scaling beyond 1 backend instance requires Redis-backed rate limiting.
-  - *Worker or AI outage:* Document uploads remain safely persisted; AI extraction jobs retry boundedly and fail cleanly without corrupting deterministic project records.
+- **ClamAV outage in staging:** Sync uploads fail closed (`HTTP 503 malware_scanner_unavailable`) and audit logs record `document.malware_scan_failed`; zero unscanned bytes enter clean downloads or AI extraction.
+- **S3 persistence rollback:** If database flush/commit fails after `S3ObjectStorage.put_bytes`, `document_service` calls `delete_bytes` immediately so orphaned objects do not accumulate.
+- **JWKS / IdP outage:** `/api/v1/health` and `/api/v1/ready` stay diagnostic while protected API endpoints return `401`.
+- **Single-replica limitation:** Rate limiting (`120 req/min` in staging/production) is in-memory per process; horizontally scaling `backend` requires shared Redis rate-limit counters.
