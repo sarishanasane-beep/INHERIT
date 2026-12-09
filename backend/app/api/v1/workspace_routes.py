@@ -53,6 +53,7 @@ from backend.app.schemas.api import (
     QuestionCreate,
     QuestionOut,
     QuestionUpdate,
+    SignedDownloadOut,
     TaskCreate,
     TaskDependencyCreate,
     TaskHistoryOut,
@@ -67,9 +68,11 @@ from backend.app.security.rbac import (
 )
 from backend.app.security.url_safety import validate_public_github_url
 from backend.app.services.audit import create_notification, record_audit_log
+from backend.app.security.uploads import build_malware_scanner
 from backend.app.services.document_service import (
     delete_project_document,
     download_project_document,
+    generate_document_download_url,
     list_document_versions,
     upload_project_document,
 )
@@ -633,6 +636,7 @@ async def upload_document(
         document_type=document_type,
         existing_document_id=existing_document_id,
         max_bytes=settings.max_upload_bytes,
+        scanner=build_malware_scanner(settings),
     )
     return DocumentOut(
         id=doc.id,
@@ -646,6 +650,8 @@ async def upload_document(
         file_size=doc.file_size,
         checksum=doc.checksum,
         processing_status=doc.processing_status,
+        scan_status=doc.scan_status,
+        scan_engine=doc.scan_engine,
         created_at=doc.created_at,
     )
 
@@ -680,6 +686,8 @@ def list_documents(
             file_size=d.file_size,
             checksum=d.checksum,
             processing_status=d.processing_status,
+            scan_status=d.scan_status,
+            scan_engine=d.scan_engine,
             created_at=d.created_at,
         )
         for d in docs
@@ -705,10 +713,38 @@ def get_document_versions(
             "version_number": v.version_number,
             "checksum": v.checksum,
             "file_size": v.file_size,
+            "scan_status": v.scan_status,
+            "scan_engine": v.scan_engine,
             "created_at": v.created_at,
         }
         for v in versions
     ]
+
+
+@router.get("/documents/{document_id}/download-url", response_model=SignedDownloadOut)
+def get_document_signed_download_url(
+    organization_id: str,
+    project_id: str,
+    document_id: str,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+    settings: Settings = Depends(get_app_settings),
+) -> SignedDownloadOut:
+    require_project_member(
+        db, organization_id, project_id, current_user, allowed_roles=PROJECT_STANDARD_ROLES
+    )
+    activate_tenant_context(db, organization_id)
+
+    storage = build_object_storage(settings)
+    doc, signed_url, ttl = generate_document_download_url(
+        db, storage, organization_id, project_id, document_id
+    )
+    return SignedDownloadOut(
+        document_id=doc.id,
+        version_number=doc.current_version,
+        download_url=signed_url,
+        expires_in_seconds=ttl,
+    )
 
 
 @router.get("/documents/{document_id}/download")

@@ -18,6 +18,7 @@ from backend.app.api.deps import (
 )
 from backend.app.core.config import Settings
 from backend.app.core.errors import ConflictError, ForbiddenError, NotFoundError
+from backend.app.core.metrics import metrics_registry
 from backend.app.db.base import utc_now
 from backend.app.models.operations import AuditLog, Notification
 from backend.app.models.tenancy import (
@@ -72,6 +73,7 @@ def readiness_check(
         db_ok = True
     except Exception:
         db_ok = False
+        metrics_registry.increment("db_readiness_failures_total")
 
     if settings.ai_provider_mode == "mock" and (
         settings.inherit_env in {"development", "test"}
@@ -95,6 +97,12 @@ def readiness_check(
     }
     status_code = 200 if db_ok else 503
     return JSONResponse(status_code=status_code, content=payload)
+
+
+@router.get("/metrics")
+def get_metrics() -> dict[str, float | int]:
+    """Return aggregate operational counters without tenant IDs, PII, or secrets."""
+    return metrics_registry.snapshot()
 
 
 @router.post("/auth/dev-login", response_model=DevLoginResponse)

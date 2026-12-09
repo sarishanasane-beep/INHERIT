@@ -1,0 +1,89 @@
+name: Staging Release Pipeline (Manual Gate)
+
+on:
+  workflow_dispatch:
+    inputs:
+      deploy_target:
+        description: "Confirm staging target environment (staging only)"
+        required: true
+        default: "staging"
+      image_tag:
+        description: "Immutable container tag (default: Git commit SHA)"
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  verify-release-candidate:
+    name: Verify Staging Candidate Checks
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Verify commit matches requested target
+        run: |
+          if [ "${{ github.event.inputs.deploy_target }}" != "staging" ]; then
+            echo "This workflow is restricted strictly to staging deployments."
+            exit 1
+          fi
+
+      - name: Build backend/worker container image (no deploy)
+        run: |
+          TAG="${{ github.event.inputs.image_tag }}"
+          if [ -z "$TAG" ]; then TAG="${{ github.sha }}"; fi
+          docker build -f Dockerfile.backend -t "inherit-backend:${TAG}" .
+
+      - name: Build frontend container image (no deploy)
+        run: |
+          TAG="${{ github.event.inputs.image_tag }}"
+          if [ -z "$TAG" ]; then TAG="${{ github.sha }}"; fi
+          docker build -f frontend/Dockerfile -t "inherit-frontend:${TAG}" .
+
+  staging-deploy:
+    name: Gated Staging Rollout (Requires Environment Approval)
+    needs: verify-release-candidate
+    runs-on: ubuntu-24.04
+    # Configure protected GitHub Environment 'staging' with Required Reviewers before enabling rollout.
+    environment:
+      name: staging
+      url: ${{ vars.STAGING_PUBLIC_URL }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Verify staging rollout prerequisites are explicitly configured
+        env:
+          STAGING_DEPLOY_ENABLED: ${{ vars.STAGING_DEPLOY_ENABLED }}
+          STAGING_API_URL: ${{ vars.STAGING_API_URL }}
+        run: |
+          if [ "${STAGING_DEPLOY_ENABLED}" != "true" ]; then
+            echo "Staging deploy hook disabled: set repository/environment variable STAGING_DEPLOY_ENABLED=true and configure hosting/DB/OIDC/S3 secrets under protected environment 'staging' before activating rollout."
+            exit 1
+          fi
+          if [ -z "${STAGING_API_URL}" ]; then
+            echo "STAGING_API_URL variable must be configured on the staging environment."
+            exit 1
+          fi
+
+      - name: Run database migration gate (stub — bind platform/network secret on activation)
+        env:
+          MIGRATION_DATABASE_URL: ${{ secrets.STAGING_MIGRATION_DATABASE_URL }}
+        run: |
+          if [ -z "${MIGRATION_DATABASE_URL}" ]; then
+            echo "STAGING_MIGRATION_DATABASE_URL secret is missing."
+            exit 1
+          fi
+          python3 -m pip install --upgrade pip
+          pip install -r requirements.txt
+          DATABASE_URL="${MIGRATION_DATABASE_URL}" python3 -m alembic -c alembic.ini upgrade head
+
+      - name: Post-deploy readiness smoke check (fail closed if /ready returns non-200)
+        env:
+          STAGING_API_URL: ${{ vars.STAGING_API_URL }}
+        run: |
+          curl --fail --show-error --silent "${STAGING_API_URL%/}/api/v1/ready"
+          echo "Staging readiness check succeeded."

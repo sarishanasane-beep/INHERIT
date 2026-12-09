@@ -13,7 +13,7 @@ from backend.app.core.config import Settings, get_settings
 from backend.app.core.logging import org_id_ctx
 from backend.app.db.session import clear_tenant_context, set_tenant_context, set_user_context
 from backend.app.models.tenancy import User
-from backend.app.security.auth import AuthError, build_auth_provider
+from backend.app.security.auth import AuthError, AuthUser, build_auth_provider, build_external_subject
 
 
 class TransactionalAPIRoute(APIRoute):
@@ -61,6 +61,43 @@ def get_app_settings(request: Request) -> Settings:
     return getattr(request.app.state, "settings", get_settings())
 
 
+def resolve_or_provision_user(db: Session, auth_user: AuthUser) -> User:
+    """Resolve user strictly by canonical (issuer, subject), handling IdP email updates safely."""
+    external_subject = build_external_subject(auth_user)
+    normalized_email = auth_user.email.strip().lower()
+    display_name = auth_user.display_name.strip() or normalized_email
+
+    user = db.scalar(select(User).where(User.external_subject == external_subject))
+    if user is None:
+        email_conflict = db.scalar(select(User).where(User.email == normalized_email))
+        if email_conflict is not None:
+            raise AuthError("Account email is already bound to a different identity.")
+        user = User(
+            external_subject=external_subject,
+            email=normalized_email,
+            display_name=display_name,
+        )
+        db.add(user)
+        db.flush()
+    else:
+        if not user.is_active:
+            raise AuthError("User account is inactive.")
+        if normalized_email and user.email != normalized_email:
+            email_conflict = db.scalar(
+                select(User).where(User.email == normalized_email, User.id != user.id)
+            )
+            if email_conflict is not None:
+                raise AuthError("Authenticated email conflicts with another account.")
+            user.email = normalized_email
+        if display_name and user.display_name != display_name:
+            user.display_name = display_name
+        db.flush()
+
+    if not user.is_active:
+        raise AuthError("User account is inactive.")
+    return user
+
+
 def get_current_user(
     authorization: str | None = Header(default=None),
     db: Session = Depends(get_db),
@@ -75,18 +112,7 @@ def get_current_user(
 
     provider = build_auth_provider(settings)
     auth_user = provider.verify_token(token)
-
-    user = db.scalar(select(User).where(User.external_subject == auth_user.subject))
-    if user is None:
-        user = User(
-            external_subject=auth_user.subject,
-            email=auth_user.email,
-            display_name=auth_user.display_name,
-        )
-        db.add(user)
-        db.flush()
-    if not user.is_active:
-        raise AuthError("User account is inactive.")
+    user = resolve_or_provision_user(db, auth_user)
     set_user_context(db, user.id)
     return user
 

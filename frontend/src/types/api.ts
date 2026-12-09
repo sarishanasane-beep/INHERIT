@@ -90,6 +90,8 @@ export interface DocumentItem {
   file_size: number;
   checksum: string;
   processing_status: string;
+  scan_status?: string;
+  scan_engine?: string | null;
   created_at: string;
 }
 
@@ -98,6 +100,8 @@ export interface DocumentVersionItem {
   version_number: number;
   checksum: string;
   file_size: number;
+  scan_status?: string;
+  scan_engine?: string | null;
   created_at: string;
 }
 

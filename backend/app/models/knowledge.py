@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+from datetime import datetime
+
 from sqlalchemy import (
     Boolean,
+    DateTime,
     ForeignKey,
     ForeignKeyConstraint,
     Integer,
@@ -46,6 +49,12 @@ class Document(Base, UUIDPrimaryKeyMixin, TimestampMixin, OrganizationOwnedMixin
     checksum: Mapped[str] = mapped_column(String(128), nullable=False)
     storage_key: Mapped[str] = mapped_column(String(255), nullable=False)
     processing_status: Mapped[str] = mapped_column(String(32), default="processed", nullable=False)
+    scan_status: Mapped[str] = mapped_column(
+        String(32), default="clean", server_default="clean", nullable=False
+    )
+    scan_engine: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    scan_signature: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    scan_checked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
 
 class DocumentVersion(Base, UUIDPrimaryKeyMixin, TimestampMixin, OrganizationOwnedMixin):
@@ -73,6 +82,12 @@ class DocumentVersion(Base, UUIDPrimaryKeyMixin, TimestampMixin, OrganizationOwn
     uploaded_by_user_id: Mapped[str] = mapped_column(
         String(36), ForeignKey("users.id", ondelete="RESTRICT"), nullable=False
     )
+    scan_status: Mapped[str] = mapped_column(
+        String(32), default="clean", server_default="clean", nullable=False
+    )
+    scan_engine: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    scan_signature: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    scan_checked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
 
 class SourceRecordModel(Base, UUIDPrimaryKeyMixin, TimestampMixin, OrganizationOwnedMixin):

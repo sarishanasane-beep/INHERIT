@@ -3,6 +3,7 @@ import { BrowserRouter, Route, Routes } from "react-router-dom";
 import { ErrorBoundary } from "./components/ErrorBoundary";
 import { AuthProvider, useAuth } from "./features/auth/AuthContext";
 import { LoginPage } from "./pages/LoginPage";
+import { OidcCallbackPage } from "./pages/OidcCallbackPage";
 import { WorkspacePage } from "./pages/WorkspacePage";
 
 const queryClient = new QueryClient({
@@ -16,12 +17,10 @@ const queryClient = new QueryClient({
 
 function AppRoutes() {
   const { token } = useAuth();
-  if (!token) {
-    return <LoginPage />;
-  }
   return (
     <Routes>
-      <Route path="*" element={<WorkspacePage />} />
+      <Route path="/auth/callback" element={<OidcCallbackPage />} />
+      <Route path="*" element={token ? <WorkspacePage /> : <LoginPage />} />
     </Routes>
   );
 }

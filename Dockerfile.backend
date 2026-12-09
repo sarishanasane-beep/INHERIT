@@ -1,0 +1,46 @@
+# syntax=docker/dockerfile:1
+
+FROM python:3.12-slim AS builder
+
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    PIP_DISABLE_PIP_VERSION_CHECK=1 \
+    PIP_NO_CACHE_DIR=1
+
+WORKDIR /build
+
+COPY pyproject.toml README.md ./
+COPY backend ./backend
+COPY worker ./worker
+
+# Install runtime dependencies plus staging adapters (boto3, cryptography) without dev/test tooling
+RUN python -m pip install --prefix=/install ".[staging]"
+
+
+FROM python:3.12-slim AS runtime
+
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    PYTHONPATH=/app \
+    INHERIT_ENV=staging
+
+RUN groupadd --gid 10001 inherit \
+    && useradd --uid 10001 --gid inherit --shell /usr/sbin/nologin --create-home inherit
+
+WORKDIR /app
+
+COPY --from=builder /install /usr/local
+COPY --chown=inherit:inherit alembic.ini ./alembic.ini
+COPY --chown=inherit:inherit backend ./backend
+COPY --chown=inherit:inherit worker ./worker
+COPY --chown=inherit:inherit scripts/seed_dev_db.py ./scripts/seed_dev_db.py
+
+USER inherit
+
+EXPOSE 8000
+
+HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 \
+    CMD ["python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/api/v1/health', timeout=3).read()"]
+
+# Worker containers override CMD to: ["python", "-m", "worker.runner"]
+CMD ["uvicorn", "backend.app.main:create_app", "--factory", "--host", "0.0.0.0", "--port", "8000", "--proxy-headers"]

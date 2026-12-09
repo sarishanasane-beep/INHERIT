@@ -203,7 +203,16 @@ class DocumentOut(BaseModel):
     file_size: int
     checksum: str
     processing_status: str
+    scan_status: str = "clean"
+    scan_engine: str | None = None
     created_at: datetime
+
+
+class SignedDownloadOut(BaseModel):
+    document_id: str
+    version_number: int
+    download_url: str
+    expires_in_seconds: int
 
 
 class DecisionCreate(BaseModel):

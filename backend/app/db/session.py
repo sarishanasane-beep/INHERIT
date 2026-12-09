@@ -10,7 +10,7 @@ from urllib.parse import urlparse
 from sqlalchemy import Engine, create_engine, event, text
 from sqlalchemy.orm import Session, sessionmaker
 
-from backend.app.core.config import get_settings
+from backend.app.core.config import Settings, get_settings
 
 
 def resolve_postgresql_test_url(
@@ -52,17 +52,35 @@ def resolve_postgresql_test_url(
     return raw_url
 
 
-def create_db_engine(database_url: str | None = None) -> Engine:
-    """Create a SQLAlchemy engine with dialect-appropriate safety settings."""
-    url = database_url or get_settings().database_url
+def create_db_engine(
+    database_url: str | None = None,
+    settings: Settings | None = None,
+) -> Engine:
+    """Create a SQLAlchemy engine with dialect-appropriate safety, pooling, and timeout settings."""
+    cfg = settings or get_settings()
+    url = database_url or cfg.database_url
     connect_args: dict[str, object] = {}
+    engine_kwargs: dict[str, object] = {
+        "pool_pre_ping": True,
+    }
     if url.startswith("sqlite"):
         connect_args["check_same_thread"] = False
+    else:
+        connect_args["connect_timeout"] = cfg.db_connect_timeout_seconds
+        connect_args["options"] = f"-c statement_timeout={cfg.db_statement_timeout_ms}"
+        engine_kwargs.update(
+            {
+                "pool_size": cfg.db_pool_size,
+                "max_overflow": cfg.db_max_overflow,
+                "pool_timeout": cfg.db_pool_timeout_seconds,
+                "pool_recycle": cfg.db_pool_recycle_seconds,
+            }
+        )
 
     engine = create_engine(
         url,
         connect_args=connect_args,
-        pool_pre_ping=True,
+        **engine_kwargs,
     )
 
     if url.startswith("sqlite"):

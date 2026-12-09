@@ -27,6 +27,22 @@ class AuthUser(BaseModel):
     subject: str
     email: str
     display_name: str
+    issuer: str | None = None
+    email_verified: bool = True
+
+
+def build_external_subject(auth_user: AuthUser) -> str:
+    """Derive a stable canonical User.external_subject scoped by (issuer, subject)."""
+    subject = auth_user.subject.strip()
+    if not subject:
+        raise AuthError("Authenticated token missing subject claim.")
+    if auth_user.issuer and auth_user.issuer.strip():
+        canonical = f"{auth_user.issuer.strip()}|{subject}"
+    else:
+        canonical = subject
+    if len(canonical) > 255:
+        raise AuthError("Authenticated subject identifier exceeds supported length.")
+    return canonical
 
 
 class AuthError(AppError):
@@ -128,11 +144,21 @@ class OIDCJwksAuthProvider(AuthProvider):
             raise AuthError("Invalid or expired managed authentication token.") from exc
 
         subject = str(payload.get("sub", "")).strip()
-        email = str(payload.get("email", "")).strip()
+        email = str(payload.get("email", "")).strip().lower()
         display_name = str(payload.get("name", "")).strip() or email or subject
+        raw_verified = payload.get("email_verified")
+        if raw_verified is False or str(raw_verified).lower() == "false":
+            raise AuthError("Verified email is required for managed sign-in.")
         if not subject or not email:
             raise AuthError("Managed token missing required subject or email claims.")
-        return AuthUser(subject=subject, email=email, display_name=display_name)
+        issuer = str(payload.get("iss") or self._issuer or "").strip() or None
+        return AuthUser(
+            subject=subject,
+            email=email,
+            display_name=display_name,
+            issuer=issuer,
+            email_verified=True,
+        )
 
 
 def build_auth_provider(settings: Settings | None = None) -> AuthProvider:

@@ -4,11 +4,15 @@ from __future__ import annotations
 
 import hashlib
 import json
+import socket
+import struct
 import uuid
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Protocol
+from typing import Literal, Protocol
 
-from backend.app.core.errors import ValidationDomainError
+from backend.app.core.config import Settings, get_settings
+from backend.app.core.errors import AppError, ValidationDomainError
 
 ALLOWED_EXTENSIONS = {
     ".txt",
@@ -33,21 +37,159 @@ ALLOWED_MIME_PREFIXES = (
 )
 
 TEXT_EXTRACTABLE_EXTENSIONS = {".txt", ".md", ".json", ".csv", ".yaml", ".yml", ".py", ".ts", ".tsx"}
+VALID_SCAN_STATUSES = {"pending_scan", "scanning", "clean", "infected", "scan_failed"}
+
+
+@dataclass(frozen=True)
+class ScanResult:
+    """Structured malware scan outcome attached to a document version."""
+
+    status: Literal["clean", "infected", "scan_failed"]
+    engine: str
+    signature: str | None = None
+    detail: str = ""
+
+
+class MalwareScannerUnavailableError(AppError):
+    """Raised when the configured malware scanner cannot be reached (fail closed)."""
+
+    def __init__(self, message: str = "Malware scanner unavailable.") -> None:
+        super().__init__("malware_scanner_unavailable", message, status_code=503)
 
 
 class MalwareScanner(Protocol):
-    """Integration boundary for pre-storage malware scanning."""
+    """Integration boundary for pre-storage and async malware scanning."""
 
     def scan_bytes(self, content: bytes, extension: str) -> None:
-        """Raise ValidationDomainError if content is unsafe."""
+        """Raise ValidationDomainError or MalwareScannerUnavailableError if unsafe/unavailable."""
+
+    def scan_payload(self, content: bytes, extension: str) -> ScanResult:
+        """Return a structured ScanResult without returning raw payload bytes."""
 
 
 class DevNoOpMalwareScanner:
-    """Development placeholder scanner that checks basic binary null-byte anomalies."""
+    """Development/test-only placeholder scanner strictly disabled in staging/production."""
+
+    def scan_payload(self, content: bytes, extension: str) -> ScanResult:
+        if extension in TEXT_EXTRACTABLE_EXTENSIONS and b"\x00" in content:
+            return ScanResult(
+                status="infected",
+                engine="dev_noop",
+                signature="unexpected_null_bytes_in_text",
+                detail="Text upload contains unexpected null bytes.",
+            )
+        return ScanResult(status="clean", engine="dev_noop")
 
     def scan_bytes(self, content: bytes, extension: str) -> None:
-        if extension in TEXT_EXTRACTABLE_EXTENSIONS and b"\x00" in content:
-            raise ValidationDomainError("Text upload contains unexpected null bytes.")
+        res = self.scan_payload(content, extension)
+        if res.status == "infected":
+            raise ValidationDomainError(res.detail or "Text upload contains unexpected null bytes.")
+
+
+class ClamAVMalwareScanner:
+    """TCP clamd INSTREAM scanner failing closed on virus detections and scanner outages."""
+
+    def __init__(
+        self,
+        *,
+        host: str,
+        port: int = 3310,
+        timeout_seconds: float = 10.0,
+        chunk_size: int = 65536,
+    ) -> None:
+        clean_host = host.strip()
+        if not clean_host:
+            raise ValueError("ClamAVMalwareScanner requires a non-empty host.")
+        if port < 1 or port > 65535:
+            raise ValueError("ClamAV port must be between 1 and 65535.")
+        self._host = clean_host
+        self._port = port
+        self._timeout_seconds = timeout_seconds
+        self._chunk_size = chunk_size
+
+    def _communicate_instream(self, content: bytes) -> str:
+        with socket.create_connection((self._host, self._port), timeout=self._timeout_seconds) as sock:
+            sock.settimeout(self._timeout_seconds)
+            sock.sendall(b"zINSTREAM\x00")
+            for offset in range(0, len(content), self._chunk_size):
+                chunk = content[offset : offset + self._chunk_size]
+                sock.sendall(struct.pack("!I", len(chunk)) + chunk)
+            sock.sendall(b"\x00\x00\x00\x00")
+            chunks: list[bytes] = []
+            while True:
+                part = sock.recv(4096)
+                if not part:
+                    break
+                chunks.append(part)
+                if b"\x00" in part or b"\n" in part:
+                    break
+            return b"".join(chunks).rstrip(b"\x00\r\n ").decode("utf-8", errors="replace")
+
+    def scan_payload(self, content: bytes, extension: str) -> ScanResult:
+        _ = extension
+        try:
+            reply = self._communicate_instream(content).strip()
+        except OSError as exc:
+            return ScanResult(
+                status="scan_failed",
+                engine="clamav",
+                detail=f"ClamAV communication failed ({type(exc).__name__}).",
+            )
+
+        if reply.endswith("OK"):
+            return ScanResult(status="clean", engine="clamav")
+        if reply.endswith("FOUND"):
+            sig = reply.removeprefix("stream:").removesuffix("FOUND").strip() or "unknown_signature"
+            return ScanResult(
+                status="infected",
+                engine="clamav",
+                signature=sig,
+                detail=f"Malware detected: {sig}",
+            )
+        return ScanResult(
+            status="scan_failed",
+            engine="clamav",
+            detail=f"Unexpected ClamAV response: {reply[:120] or '<empty>'}",
+        )
+
+    def scan_bytes(self, content: bytes, extension: str) -> None:
+        res = self.scan_payload(content, extension)
+        if res.status == "infected":
+            raise ValidationDomainError(res.detail or "Upload rejected: malware detected.")
+        if res.status == "scan_failed":
+            raise MalwareScannerUnavailableError(res.detail or "ClamAV malware scan failed.")
+
+
+def run_malware_scan(scanner: MalwareScanner, content: bytes, extension: str) -> ScanResult:
+    """Invoke scan_payload or adapt legacy custom MalwareScanner implementations cleanly."""
+    scan_payload = getattr(scanner, "scan_payload", None)
+    if callable(scan_payload):
+        return scan_payload(content, extension)
+    try:
+        scanner.scan_bytes(content, extension)
+        return ScanResult(status="clean", engine=type(scanner).__name__)
+    except ValidationDomainError as exc:
+        return ScanResult(status="infected", engine=type(scanner).__name__, detail=str(exc))
+    except Exception as exc:
+        return ScanResult(status="scan_failed", engine=type(scanner).__name__, detail=str(exc))
+
+
+def build_malware_scanner(settings: Settings | None = None) -> MalwareScanner:
+    """Return configured MalwareScanner implementation (fail closed in staging/production)."""
+    cfg = settings or get_settings()
+    if cfg.inherit_env in {"staging", "production"} and cfg.malware_scanner_mode == "dev_noop":
+        raise RuntimeError(
+            "DevNoOpMalwareScanner is strictly forbidden in staging and production environments."
+        )
+    if cfg.malware_scanner_mode == "clamav":
+        if not cfg.clamav_host.strip():
+            raise RuntimeError("MALWARE_SCANNER_MODE=clamav requires CLAMAV_HOST to be configured.")
+        return ClamAVMalwareScanner(
+            host=cfg.clamav_host,
+            port=cfg.clamav_port,
+            timeout_seconds=cfg.clamav_timeout_seconds,
+        )
+    return DevNoOpMalwareScanner()
 
 
 def validate_upload(
@@ -56,6 +198,8 @@ def validate_upload(
     data: bytes,
     max_bytes: int,
     scanner: MalwareScanner | None = None,
+    *,
+    run_scanner: bool = True,
 ) -> tuple[str, str, str, str]:
     """Validate uploaded file and return (safe_storage_key, normalized_ext, mime, sha256)."""
     if not filename or not filename.strip():
@@ -88,8 +232,9 @@ def validate_upload(
         except (UnicodeDecodeError, json.JSONDecodeError) as exc:
             raise ValidationDomainError("Uploaded .json file is not valid UTF-8 JSON.") from exc
 
-    active_scanner = scanner or DevNoOpMalwareScanner()
-    active_scanner.scan_bytes(data, ext)
+    if run_scanner:
+        active_scanner = scanner or DevNoOpMalwareScanner()
+        active_scanner.scan_bytes(data, ext)
 
     checksum = hashlib.sha256(data).hexdigest()
     storage_key = f"{uuid.uuid4()}{ext}"

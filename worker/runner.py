@@ -5,15 +5,20 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import signal
+import time
 
 from sqlalchemy import select
 from sqlalchemy.orm import Session, sessionmaker
 
 from backend.app.ai.providers.factory import build_ai_provider
+from backend.app.core.config import get_settings
+from backend.app.core.logging import configure_logging
+from backend.app.core.metrics import metrics_registry
 from backend.app.db.base import utc_now
-from backend.app.db.session import tenant_transaction
+from backend.app.db.session import create_db_engine, create_session_factory, tenant_transaction
 from backend.app.models.operations import BackgroundJob
-from backend.app.models.tenancy import ProjectMember
+from backend.app.models.tenancy import Organization, ProjectMember
 from backend.app.security.rbac import PROJECT_WRITE_ROLES
 from backend.app.services.knowledge_service import extract_claims_from_source
 
@@ -158,21 +163,25 @@ def process_single_job(
             job.completed_at = utc_now()
             job.error_category = None
             job.safe_error_message = None
+            metrics_registry.increment("worker_jobs_succeeded_total")
         except PermissionError:
             job.error_category = "PermissionError"
             job.safe_error_message = "Actor authorization revoked before job execution."
             job.status = "failed"
             job.completed_at = utc_now()
+            metrics_registry.increment("worker_jobs_failed_total")
         except ValueError:
             job.error_category = "ValueError"
             job.safe_error_message = "Invalid or unsupported background job specification."
             job.status = "failed"
             job.completed_at = utc_now()
+            metrics_registry.increment("worker_jobs_failed_total")
         except Exception as exc:
             job.error_category = type(exc).__name__
             job.safe_error_message = "Background job execution failed safely."
             job.status = "retry_scheduled" if job.attempt_count < job.max_attempts else "failed"
             job.completed_at = utc_now()
+            metrics_registry.increment("worker_jobs_failed_total")
 
         logger.info(
             "worker_job_finished",
@@ -186,3 +195,77 @@ def process_single_job(
             },
         )
         return job.status
+
+
+def claim_and_process_next_job(session_factory: sessionmaker[Session]) -> str | None:
+    """Poll queued/retryable jobs per tenant without bypassing PostgreSQL RLS."""
+    with session_factory() as db:
+        org_ids = list(db.scalars(select(Organization.id).order_by(Organization.created_at.asc())))
+
+    for org_id in org_ids:
+        next_job_id: str | None = None
+        with tenant_transaction(session_factory, org_id) as db:
+            next_job = db.scalar(
+                select(BackgroundJob)
+                .where(
+                    BackgroundJob.organization_id == org_id,
+                    BackgroundJob.status.in_(("queued", "retry_scheduled")),
+                    BackgroundJob.attempt_count < BackgroundJob.max_attempts,
+                )
+                .order_by(BackgroundJob.created_at.asc())
+                .limit(1)
+            )
+            if next_job is not None:
+                next_job_id = next_job.id
+        if next_job_id is not None:
+            return process_single_job(session_factory, next_job_id, org_id)
+    return None
+
+
+def run_worker_loop(
+    session_factory: sessionmaker[Session] | None = None,
+    *,
+    poll_interval_seconds: float = 2.0,
+    max_iterations: int | None = None,
+) -> int:
+    """Run the tenant-safe worker loop until SIGTERM/SIGINT or max_iterations."""
+    settings = get_settings()
+    configure_logging(settings.inherit_log_level)
+    if session_factory is None:
+        engine = create_db_engine(settings.database_url, settings=settings)
+        session_factory = create_session_factory(engine)
+
+    stop_requested = False
+
+    def _request_stop(_signum, _frame) -> None:
+        nonlocal stop_requested
+        stop_requested = True
+
+    try:
+        signal.signal(signal.SIGTERM, _request_stop)
+        signal.signal(signal.SIGINT, _request_stop)
+    except ValueError:
+        # Running inside a non-main thread (e.g., pytest); skip process signal hooks.
+        pass
+
+    processed = 0
+    iterations = 0
+    logger.info("worker_started")
+    while not stop_requested:
+        if max_iterations is not None and iterations >= max_iterations:
+            break
+        iterations += 1
+        outcome = claim_and_process_next_job(session_factory)
+        if outcome is not None:
+            processed += 1
+            continue
+        if max_iterations is not None and iterations >= max_iterations:
+            break
+        time.sleep(poll_interval_seconds)
+
+    logger.info("worker_stopped", extra={"extra_fields": {"processed": processed}})
+    return processed
+
+
+if __name__ == "__main__":
+    run_worker_loop()

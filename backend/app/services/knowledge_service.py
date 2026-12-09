@@ -21,8 +21,9 @@ from backend.app.ai.retrieval.keyword_search import RetrievalHit, search_project
 from backend.app.ai.schemas import ClaimOrigin, ClaimType, ExtractedClaim, SourceRecord, SourceType, ValidationStatus
 from backend.app.ai.validation.span_validator import validate_extracted_claim
 from backend.app.core.errors import AppError, ConflictError, NotFoundError, ValidationDomainError
+from backend.app.core.metrics import metrics_registry
 from backend.app.models.collaboration import Conversation, Message
-from backend.app.models.knowledge import CorrectionRequest, KnowledgeFact, SourceRecordModel
+from backend.app.models.knowledge import CorrectionRequest, Document, KnowledgeFact, SourceRecordModel
 from backend.app.models.operations import AIUsageRecord
 from backend.app.models.tenancy import Organization
 from backend.app.repositories.tenant import get_scoped_or_404
@@ -86,6 +87,7 @@ def _record_ai_usage(
         error_category=error_category,
     )
     db.add(record)
+    metrics_registry.increment("ai_tokens_recorded_total", input_tokens + output_tokens)
     return record
 
 
@@ -101,6 +103,18 @@ async def extract_claims_from_source(
     source_model = get_scoped_or_404(
         db, SourceRecordModel, source_id, organization_id, project_id, "Source not found."
     )
+    if source_model.external_ref:
+        linked_doc = db.scalar(
+            select(Document).where(
+                Document.organization_id == organization_id,
+                Document.project_id == project_id,
+                Document.id == source_model.external_ref,
+            )
+        )
+        if linked_doc is not None and linked_doc.scan_status != "clean":
+            raise ConflictError(
+                f"AI knowledge extraction is blocked because source document scan_status is '{linked_doc.scan_status}'."
+            )
     _check_org_ai_budget(db, organization_id)
 
     sys_prompt, usr_prompt = build_extraction_prompt(

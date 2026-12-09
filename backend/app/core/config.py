@@ -31,9 +31,31 @@ class Settings(BaseSettings):
     auth_issuer: str = ""
     auth_audience: str = ""
 
-    storage_backend: Literal["local", "s3_stub"] = "local"
+    # Database pool & PostgreSQL timeout hardening
+    db_pool_size: int = Field(default=10, ge=1, le=100)
+    db_max_overflow: int = Field(default=10, ge=0, le=100)
+    db_pool_timeout_seconds: int = Field(default=30, ge=1, le=120)
+    db_pool_recycle_seconds: int = Field(default=1800, ge=60, le=86400)
+    db_connect_timeout_seconds: int = Field(default=10, ge=1, le=60)
+    db_statement_timeout_ms: int = Field(default=15000, ge=100, le=300000)
+
+    # Object storage (local for dev/test only; s3 for staging/production)
+    storage_backend: Literal["local", "s3", "s3_stub"] = "local"
     local_storage_root: str = "./local_storage"
     max_upload_bytes: int = Field(default=10 * 1024 * 1024, gt=0)
+    s3_bucket: str = ""
+    s3_region: str = "us-east-1"
+    s3_endpoint_url: str = ""
+    s3_kms_key_id: str = ""
+    s3_use_ssl: bool = True
+    s3_signed_url_expiry_seconds: int = Field(default=120, ge=30, le=300)
+
+    # Malware scanning (dev_noop for local dev/test only; clamav required in staging/prod)
+    malware_scanner_mode: Literal["dev_noop", "clamav"] = "dev_noop"
+    clamav_host: str = ""
+    clamav_port: int = Field(default=3310, ge=1, le=65535)
+    clamav_timeout_seconds: float = Field(default=10.0, gt=0.0, le=60.0)
+    allow_dev_noop_scanner_in_test: bool = True
 
     ai_provider_mode: Literal["mock", "dev_bharatcode"] = "mock"
     allow_dev_ai_provider: bool = False

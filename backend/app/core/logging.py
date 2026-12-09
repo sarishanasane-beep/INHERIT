@@ -21,19 +21,35 @@ _SENSITIVE_KEYS = {
     "authorization",
     "bharatcode_api_key",
     "auth_jwt_secret",
+    "database_url",
+    "test_database_url",
+    "signed_url",
+    "download_url",
+    "upload_url",
+    "aws_secret_access_key",
 }
 
 
+def _redact_value(value: Any) -> Any:
+    if isinstance(value, dict):
+        return redact_sensitive(value)
+    if isinstance(value, list):
+        return [_redact_value(item) for item in value]
+    return value
+
+
 def redact_sensitive(data: dict[str, Any]) -> dict[str, Any]:
-    """Return a shallow copy with sensitive keys redacted."""
+    """Return a deep-sanitized copy with sensitive keys and nested dicts redacted."""
     sanitized: dict[str, Any] = {}
     for key, value in data.items():
-        if key.lower() in _SENSITIVE_KEYS or any(
-            marker in key.lower() for marker in ("secret", "password", "token", "api_key")
+        lowered = key.lower()
+        if lowered in _SENSITIVE_KEYS or any(
+            marker in lowered
+            for marker in ("secret", "password", "token", "api_key", "signature", "signed_url", "dsn")
         ):
             sanitized[key] = "[REDACTED]"
         else:
-            sanitized[key] = value
+            sanitized[key] = _redact_value(value)
     return sanitized
 
 
@@ -41,10 +57,12 @@ class StructuredJsonFormatter(logging.Formatter):
     """Format log records as single-line JSON without leaking secrets."""
 
     def format(self, record: logging.LogRecord) -> str:
+        import os
+
         payload: dict[str, Any] = {
             "timestamp": datetime.now(timezone.utc).isoformat(),
             "level": record.levelname,
-            "service": "inherit-backend",
+            "service": os.getenv("INHERIT_SERVICE_NAME", "inherit-backend"),
             "logger": record.name,
             "message": record.getMessage(),
         }

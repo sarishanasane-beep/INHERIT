@@ -1,0 +1,115 @@
+# Local production-like verification stack for INHERIT.
+# NOTE: Defaults below are strictly for disposable local Compose verification — never use in staging/production.
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: ${LOCAL_PG_ADMIN_USER:-inherit_admin}
+      POSTGRES_PASSWORD: ${LOCAL_PG_ADMIN_PASSWORD:-local_compose_admin_pw}
+      POSTGRES_DB: ${LOCAL_PG_DB:-inherit}
+    ports:
+      - "5432:5432"
+    volumes:
+      - inherit_pg_data:/var/lib/postgresql/data
+      - ./infra/postgres-init:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${LOCAL_PG_ADMIN_USER:-inherit_admin} -d ${LOCAL_PG_DB:-inherit}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  migrate:
+    build:
+      context: .
+      dockerfile: Dockerfile.backend
+    environment:
+      INHERIT_ENV: development
+      DATABASE_URL: postgresql+psycopg://${LOCAL_PG_ADMIN_USER:-inherit_admin}:${LOCAL_PG_ADMIN_PASSWORD:-local_compose_admin_pw}@postgres:5432/${LOCAL_PG_DB:-inherit}
+    command: ["alembic", "-c", "alembic.ini", "upgrade", "head"]
+    depends_on:
+      postgres:
+        condition: service_healthy
+    restart: "no"
+
+  backend:
+    build:
+      context: .
+      dockerfile: Dockerfile.backend
+    environment:
+      INHERIT_ENV: ${INHERIT_ENV:-development}
+      INHERIT_LOG_LEVEL: ${INHERIT_LOG_LEVEL:-INFO}
+      INHERIT_CORS_ORIGINS: ${INHERIT_CORS_ORIGINS:-http://localhost:8080}
+      DATABASE_URL: ${DATABASE_URL:-postgresql+psycopg://inherit_app:local_compose_app_pw@postgres:5432/inherit}
+      AUTH_PROVIDER_MODE: ${AUTH_PROVIDER_MODE:-dev_jwt}
+      AUTH_JWT_SECRET: ${AUTH_JWT_SECRET:-local-compose-non-production-secret-key-32bytes!}
+      STORAGE_BACKEND: ${STORAGE_BACKEND:-local}
+      LOCAL_STORAGE_ROOT: /tmp/inherit_local_storage
+      MALWARE_SCANNER_MODE: ${MALWARE_SCANNER_MODE:-dev_noop}
+      AI_PROVIDER_MODE: ${AI_PROVIDER_MODE:-mock}
+      ALLOW_STAGING_MOCK_AI: ${ALLOW_STAGING_MOCK_AI:-false}
+    ports:
+      - "8000:8000"
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/api/v1/ready', timeout=3).read()"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+
+  worker:
+    build:
+      context: .
+      dockerfile: Dockerfile.backend
+    environment:
+      INHERIT_ENV: ${INHERIT_ENV:-development}
+      INHERIT_LOG_LEVEL: ${INHERIT_LOG_LEVEL:-INFO}
+      DATABASE_URL: ${DATABASE_URL:-postgresql+psycopg://inherit_app:local_compose_app_pw@postgres:5432/inherit}
+      STORAGE_BACKEND: ${STORAGE_BACKEND:-local}
+      LOCAL_STORAGE_ROOT: /tmp/inherit_local_storage
+      MALWARE_SCANNER_MODE: ${MALWARE_SCANNER_MODE:-dev_noop}
+      AI_PROVIDER_MODE: ${AI_PROVIDER_MODE:-mock}
+    command: ["python", "-m", "worker.runner"]
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+
+  frontend:
+    build:
+      context: .
+      dockerfile: frontend/Dockerfile
+      args:
+        VITE_API_BASE_URL: ${VITE_API_BASE_URL:-http://localhost:8000/api/v1}
+        VITE_AUTH_MODE: ${VITE_AUTH_MODE:-dev_jwt}
+    ports:
+      - "8080:8080"
+    depends_on:
+      backend:
+        condition: service_healthy
+
+  # Optional local S3-compatible object storage for Phase E integration drills
+  minio:
+    image: minio/minio:RELEASE.2025-02-07T23-21-09Z
+    profiles: ["storage"]
+    environment:
+      MINIO_ROOT_USER: ${LOCAL_MINIO_USER:-inherit_minio_local}
+      MINIO_ROOT_PASSWORD: ${LOCAL_MINIO_PASSWORD:-local_minio_secret_pw}
+    command: server /data --console-address ":9001"
+    ports:
+      - "9000:9000"
+      - "9001:9001"
+    volumes:
+      - inherit_minio_data:/data
+
+  # Optional local ClamAV daemon for Phase F malware scan integration drills
+  clamav:
+    image: clamav/clamav:1.4
+    profiles: ["security"]
+    ports:
+      - "3310:3310"
+
+volumes:
+  inherit_pg_data:
+  inherit_minio_data:

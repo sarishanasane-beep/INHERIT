@@ -22,10 +22,12 @@ from backend.app.core.errors import (
     unhandled_exception_handler,
 )
 from backend.app.core.logging import configure_logging, request_id_ctx
+from backend.app.core.metrics import metrics_registry
 from backend.app.db.base import Base
 from backend.app.db.session import create_db_engine, create_session_factory
 from backend.app.integrations.storage import build_object_storage
 from backend.app.security.auth import build_auth_provider
+from backend.app.security.uploads import build_malware_scanner
 
 
 def create_app(
@@ -45,8 +47,9 @@ def create_app(
         raise RuntimeError(
             "SQLite database_url is forbidden in staging and production environments."
         )
+    build_malware_scanner(cfg)
 
-    engine = create_db_engine(cfg.database_url)
+    engine = create_db_engine(cfg.database_url, settings=cfg)
     if init_sqlite_schema and cfg.database_url.startswith("sqlite"):
         Base.metadata.create_all(bind=engine)
     session_factory = create_session_factory(engine)
@@ -87,6 +90,7 @@ def create_app(
         while bucket and now - bucket[0] > 60.0:
             bucket.popleft()
         if len(bucket) >= rate_limit:
+            metrics_registry.increment("http_rate_limited_total")
             logger.warning(
                 "http_rate_limited",
                 extra={
@@ -109,6 +113,12 @@ def create_app(
         try:
             response = await call_next(request)
             duration_ms = round((time.perf_counter() - start) * 1000.0, 2)
+            metrics_registry.increment("http_requests_total")
+            metrics_registry.observe_latency_ms(duration_ms)
+            if response.status_code == 401:
+                metrics_registry.increment("auth_failures_total")
+            elif response.status_code >= 500:
+                metrics_registry.increment("http_5xx_total")
             response.headers["X-Request-ID"] = req_id
             response.headers["X-Content-Type-Options"] = "nosniff"
             response.headers["X-Frame-Options"] = "DENY"
