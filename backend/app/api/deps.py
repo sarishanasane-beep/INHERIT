@@ -25,10 +25,12 @@ class TransactionalAPIRoute(APIRoute):
         async def custom_route_handler(request: Request):
             response = await original_route_handler(request)
             db: Session | None = getattr(request.state, "_inherit_db", None)
-            if db is not None and db.is_active:
+            if db is not None and (db.in_transaction() or bool(db.new or db.dirty or db.deleted)):
                 # Commit while transaction-local RLS context (app.current_organization_id /
                 # app.current_user_id) is still active so newly added/dirty ORM rows pass WITH CHECK.
                 db.commit()
+                clear_tenant_context(db)
+            elif db is not None:
                 clear_tenant_context(db)
             return response
 
@@ -42,7 +44,7 @@ def get_db(request: Request) -> Generator[Session, None, None]:
     request.state._inherit_db = db
     try:
         yield db
-        if db.is_active:
+        if db.in_transaction():
             db.commit()
     except Exception:
         db.rollback()

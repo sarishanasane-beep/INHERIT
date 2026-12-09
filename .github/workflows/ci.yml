@@ -42,7 +42,18 @@ jobs:
           python scripts/seed_dev_db.py
           python scripts/seed_dev_db.py
       - name: Run full pytest suite (fails if live PostgreSQL RLS test is skipped)
-        run: python -m pytest -v -rs backend/tests
+        run: |
+          set -o pipefail
+          python -m pytest -v -rs --tb=short --junitxml=backend-junit.xml backend/tests 2>&1 | tee backend-pytest.log
+      - name: Upload backend failure diagnostics
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: backend-failure-diagnostics
+          path: |
+            backend-pytest.log
+            backend-junit.xml
+          retention-days: 7
       - name: Run Phase 0 deterministic validation spike
         run: python scripts/phase0_spike.py
 
