@@ -7,7 +7,7 @@ on:
 
 jobs:
   backend-and-rls:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     services:
       postgres:
         image: postgres:16
@@ -33,7 +33,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
-          python-version: "3.12.10"
+          python-version: "3.12"
       - run: python -m pip install -r requirements.txt
       - name: Run Alembic migrations on PostgreSQL 16
         run: python -m alembic upgrade head
@@ -63,13 +63,13 @@ jobs:
       - run: npm run build
 
   playwright-e2e:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     needs: [backend-and-rls, frontend]
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
-          python-version: "3.12.10"
+          python-version: "3.12"
       - uses: actions/setup-node@v4
         with:
           node-version: "22"
