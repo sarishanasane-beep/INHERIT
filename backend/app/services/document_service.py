@@ -71,6 +71,8 @@ def upload_project_document(
     max_bytes: int | None = None,
     scanner: MalwareScanner | None = None,
     defer_scan_to_quarantine: bool = False,
+    pre_scanned_result: ScanResult | None = None,
+    pre_scanned_checksum: str | None = None,
 ) -> tuple[Document, DocumentVersion, SourceRecordModel | None]:
     """Validate, scan for malware, store bytes safely, version the document, and register a SourceRecord."""
     settings = get_settings()
@@ -90,8 +92,13 @@ def upload_project_document(
         scan_checksum: str | None = None
         scan_checked_at = None
     else:
-        active_scanner = scanner or build_malware_scanner(settings)
-        scan_result = run_malware_scan(active_scanner, data, ext)
+        if pre_scanned_result is not None:
+            if not pre_scanned_checksum or pre_scanned_checksum != checksum:
+                raise ConflictError("Pre-scanned content digest does not match uploaded payload.")
+            scan_result = pre_scanned_result
+        else:
+            active_scanner = scanner or build_malware_scanner(settings)
+            scan_result = run_malware_scan(active_scanner, data, ext)
         scan_checked_at = utc_now()
         if scan_result.status == "infected":
             metrics_registry.increment("malware_detections_total")

@@ -102,8 +102,9 @@ def create_session_factory(engine: Engine) -> sessionmaker[Session]:
 def set_tenant_context(db: Session, organization_id: str) -> None:
     """Set transaction-local tenant context for PostgreSQL RLS and session tracking.
 
-    Uses PostgreSQL ``set_config(..., is_local=true)`` inside the active
-    transaction so tenant state never leaks across pooled connections.
+    Always executes ``set_config(..., is_local=true)`` inside active PostgreSQL
+    transactions so nested savepoints, connection invalidations, or raw resets
+    can never leave stale session metadata out of sync with PostgreSQL RLS.
     """
     if not organization_id or not organization_id.strip():
         raise ValueError("organization_id must be a non-empty string.")

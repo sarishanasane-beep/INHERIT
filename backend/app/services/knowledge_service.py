@@ -7,7 +7,7 @@ import time
 from datetime import datetime, timezone
 
 from pydantic import BaseModel, Field
-from sqlalchemy import func, select
+from sqlalchemy import String, cast, func, select
 from sqlalchemy.orm import Session
 
 from backend.app.ai.prompts.templates import (
@@ -23,7 +23,13 @@ from backend.app.ai.validation.span_validator import validate_extracted_claim
 from backend.app.core.errors import AppError, ConflictError, NotFoundError, ValidationDomainError
 from backend.app.core.metrics import metrics_registry
 from backend.app.models.collaboration import Conversation, Message
-from backend.app.models.knowledge import CorrectionRequest, Document, KnowledgeFact, SourceRecordModel
+from backend.app.models.knowledge import (
+    CorrectionRequest,
+    Document,
+    DocumentVersion,
+    KnowledgeFact,
+    SourceRecordModel,
+)
 from backend.app.models.operations import AIUsageRecord
 from backend.app.models.tenancy import Organization
 from backend.app.repositories.tenant import get_scoped_or_404
@@ -103,6 +109,10 @@ async def extract_claims_from_source(
     source_model = get_scoped_or_404(
         db, SourceRecordModel, source_id, organization_id, project_id, "Source not found."
     )
+    if source_model.processing_status == "source_document_deleted":
+        raise ConflictError(
+            "AI knowledge extraction is blocked because the source document was deleted."
+        )
     if source_model.external_ref:
         linked_doc = db.scalar(
             select(Document).where(
@@ -111,14 +121,38 @@ async def extract_claims_from_source(
                 Document.id == source_model.external_ref,
             )
         )
-        if linked_doc is not None and (
-            linked_doc.scan_status != "clean"
-            or not linked_doc.scan_checksum
-            or linked_doc.scan_checksum != linked_doc.checksum
-        ):
+        if linked_doc is None and source_model.source_type in {"architecture_doc", "overview"}:
             raise ConflictError(
-                f"AI knowledge extraction is blocked because source document scan_status is '{linked_doc.scan_status}'."
+                "AI knowledge extraction is blocked because the linked source document is missing."
             )
+        if linked_doc is not None:
+            if (
+                linked_doc.scan_status != "clean"
+                or not linked_doc.scan_checksum
+                or linked_doc.scan_checksum != linked_doc.checksum
+            ):
+                raise ConflictError(
+                    f"AI knowledge extraction is blocked because source document scan_status is '{linked_doc.scan_status}'."
+                )
+            linked_ver = db.scalar(
+                select(DocumentVersion).where(
+                    DocumentVersion.organization_id == organization_id,
+                    DocumentVersion.project_id == project_id,
+                    DocumentVersion.document_id == linked_doc.id,
+                    cast(DocumentVersion.version_number, String) == source_model.version,
+                )
+            )
+            if (
+                linked_ver is None
+                or linked_ver.version_number != linked_doc.current_version
+                or linked_ver.scan_status != "clean"
+                or not linked_ver.scan_checksum
+                or linked_ver.scan_checksum != linked_ver.checksum
+                or linked_ver.checksum != linked_doc.checksum
+            ):
+                raise ConflictError(
+                    "AI knowledge extraction is blocked because the source document version is superseded, unverified, or mismatched."
+                )
     _check_org_ai_budget(db, organization_id)
 
     sys_prompt, usr_prompt = build_extraction_prompt(

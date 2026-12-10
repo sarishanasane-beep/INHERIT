@@ -39,13 +39,15 @@ class Settings(BaseSettings):
     db_connect_timeout_seconds: int = Field(default=10, ge=1, le=60)
     db_statement_timeout_ms: int = Field(default=15000, ge=100, le=300000)
 
-    # Object storage (local for dev/test only; s3 for staging/production)
+    # Object storage (local for dev/test only; s3 required in staging/production)
     storage_backend: Literal["local", "s3", "s3_stub"] = "local"
     local_storage_root: str = "./local_storage"
     max_upload_bytes: int = Field(default=10 * 1024 * 1024, gt=0)
     s3_bucket: str = ""
     s3_region: str = "us-east-1"
     s3_endpoint_url: str = ""
+    s3_access_key_id: str = ""
+    s3_secret_access_key: str = ""
     s3_kms_key_id: str = ""
     s3_use_ssl: bool = True
     s3_signed_url_expiry_seconds: int = Field(default=120, ge=30, le=300)
@@ -55,7 +57,12 @@ class Settings(BaseSettings):
     clamav_host: str = ""
     clamav_port: int = Field(default=3310, ge=1, le=65535)
     clamav_timeout_seconds: float = Field(default=10.0, gt=0.0, le=60.0)
+    clamav_max_concurrent_scans: int = Field(default=2, ge=1, le=32)
+    clamav_queue_wait_seconds: float = Field(default=2.0, gt=0.0, le=30.0)
     allow_dev_noop_scanner_in_test: bool = True
+
+    # Background worker polling interval (tune higher on cross-region managed DBs)
+    worker_poll_interval_seconds: float = Field(default=2.0, ge=0.1, le=300.0)
 
     ai_provider_mode: Literal["mock", "dev_bharatcode"] = "mock"
     allow_dev_ai_provider: bool = False

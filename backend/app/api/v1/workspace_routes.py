@@ -4,8 +4,9 @@ from __future__ import annotations
 
 import json
 
+import anyio
 from fastapi import APIRouter, Depends, File, Form, Query, Response, UploadFile
-from sqlalchemy import select
+from sqlalchemy import case, func, select
 from sqlalchemy.orm import Session
 
 from backend.app.api.deps import (
@@ -68,7 +69,12 @@ from backend.app.security.rbac import (
 )
 from backend.app.security.url_safety import validate_public_github_url
 from backend.app.services.audit import create_notification, record_audit_log
-from backend.app.security.uploads import build_malware_scanner
+from backend.app.security.uploads import (
+    build_malware_scanner,
+    read_upload_bounded,
+    run_malware_scan,
+    validate_upload,
+)
 from backend.app.services.document_service import (
     delete_project_document,
     download_project_document,
@@ -111,30 +117,37 @@ def get_project_overview(
     member = require_project_member(
         db, organization_id, project_id, current_user, allowed_roles=PROJECT_STANDARD_ROLES
     )
-    activate_tenant_context(db, organization_id)
 
     project = get_scoped_or_404(db, Project, project_id, organization_id)
-    tasks = db.scalars(
-        select(Task).where(Task.organization_id == organization_id, Task.project_id == project_id)
-    ).all()
-    decisions = db.scalars(
-        select(TechnicalDecision).where(
+    tasks_total, tasks_active, tasks_blocked = db.execute(
+        select(
+            func.count(Task.id),
+            func.coalesce(
+                func.sum(case((Task.status.in_(("to_do", "in_progress", "in_review")), 1), else_=0)),
+                0,
+            ),
+            func.coalesce(func.sum(case((Task.status == "blocked", 1), else_=0)), 0),
+        ).where(Task.organization_id == organization_id, Task.project_id == project_id)
+    ).one()
+    decisions_count = db.scalar(
+        select(func.count(TechnicalDecision.id)).where(
             TechnicalDecision.organization_id == organization_id,
             TechnicalDecision.project_id == project_id,
         )
-    ).all()
-    questions = db.scalars(
-        select(OpenQuestion).where(
+    )
+    open_questions_count = db.scalar(
+        select(func.count(OpenQuestion.id)).where(
             OpenQuestion.organization_id == organization_id,
             OpenQuestion.project_id == project_id,
+            OpenQuestion.status.in_(("open", "in_progress")),
         )
-    ).all()
-    docs = db.scalars(
-        select(Document).where(
+    )
+    documents_count = db.scalar(
+        select(func.count(Document.id)).where(
             Document.organization_id == organization_id,
             Document.project_id == project_id,
         )
-    ).all()
+    )
     return {
         "project": {
             "id": project.id,
@@ -148,12 +161,12 @@ def get_project_overview(
             "your_role": member.role,
         },
         "counts": {
-            "tasks_total": len(tasks),
-            "tasks_active": sum(1 for t in tasks if t.status in {"to_do", "in_progress", "in_review"}),
-            "tasks_blocked": sum(1 for t in tasks if t.status == "blocked"),
-            "decisions": len(decisions),
-            "open_questions": sum(1 for q in questions if q.status in {"open", "in_progress"}),
-            "documents": len(docs),
+            "tasks_total": int(tasks_total or 0),
+            "tasks_active": int(tasks_active or 0),
+            "tasks_blocked": int(tasks_blocked or 0),
+            "decisions": int(decisions_count or 0),
+            "open_questions": int(open_questions_count or 0),
+            "documents": int(documents_count or 0),
         },
     }
 
@@ -620,7 +633,20 @@ async def upload_document(
     )
     activate_tenant_context(db, organization_id)
 
-    raw_bytes = await file.read()
+    try:
+        raw_bytes = await read_upload_bounded(file, settings.max_upload_bytes)
+    finally:
+        await file.close()
+    _, ext, _, pre_checksum = validate_upload(
+        filename=file.filename or "",
+        content_type=file.content_type,
+        data=raw_bytes,
+        max_bytes=settings.max_upload_bytes,
+        run_scanner=False,
+    )
+    scanner = build_malware_scanner(settings)
+    # Run blocking ClamAV semaphore/socket scan off the asyncio event loop.
+    scan_result = await anyio.to_thread.run_sync(run_malware_scan, scanner, raw_bytes, ext)
     storage = build_object_storage(settings)
     doc, _, _ = upload_project_document(
         db=db,
@@ -636,7 +662,8 @@ async def upload_document(
         document_type=document_type,
         existing_document_id=existing_document_id,
         max_bytes=settings.max_upload_bytes,
-        scanner=build_malware_scanner(settings),
+        pre_scanned_result=scan_result,
+        pre_scanned_checksum=pre_checksum,
     )
     return DocumentOut(
         id=doc.id,

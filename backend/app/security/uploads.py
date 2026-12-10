@@ -6,6 +6,8 @@ import hashlib
 import json
 import socket
 import struct
+import threading
+import time
 import uuid
 from dataclasses import dataclass
 from pathlib import Path
@@ -86,8 +88,25 @@ class DevNoOpMalwareScanner:
             raise ValidationDomainError(res.detail or "Text upload contains unexpected null bytes.")
 
 
+_SHARED_SEMAPHORE_LOCK = threading.Lock()
+_SHARED_SEMAPHORES: dict[tuple[str, int, int], threading.BoundedSemaphore] = {}
+
+
+def get_shared_scan_semaphore(
+    host: str, port: int, max_concurrent_scans: int
+) -> threading.BoundedSemaphore:
+    """Return a process-wide semaphore shared across all requests targeting the same clamd endpoint."""
+    key = (host.strip().lower(), port, max_concurrent_scans)
+    with _SHARED_SEMAPHORE_LOCK:
+        sem = _SHARED_SEMAPHORES.get(key)
+        if sem is None:
+            sem = threading.BoundedSemaphore(max_concurrent_scans)
+            _SHARED_SEMAPHORES[key] = sem
+        return sem
+
+
 class ClamAVMalwareScanner:
-    """TCP clamd INSTREAM scanner failing closed on virus detections and scanner outages."""
+    """TCP clamd INSTREAM scanner with bounded concurrency, failing closed on detections/outages."""
 
     def __init__(
         self,
@@ -97,6 +116,9 @@ class ClamAVMalwareScanner:
         timeout_seconds: float = 10.0,
         chunk_size: int = 65536,
         max_scan_bytes: int = 25 * 1024 * 1024,
+        max_concurrent_scans: int = 2,
+        queue_wait_seconds: float = 2.0,
+        semaphore: threading.BoundedSemaphore | None = None,
     ) -> None:
         clean_host = host.strip()
         if not clean_host:
@@ -105,23 +127,43 @@ class ClamAVMalwareScanner:
             raise ValueError("ClamAV port must be between 1 and 65535.")
         if max_scan_bytes < 1:
             raise ValueError("ClamAV max_scan_bytes must be positive.")
+        if max_concurrent_scans < 1:
+            raise ValueError("ClamAV max_concurrent_scans must be positive.")
+        if queue_wait_seconds <= 0:
+            raise ValueError("ClamAV queue_wait_seconds must be positive.")
         self._host = clean_host
         self._port = port
         self._timeout_seconds = timeout_seconds
         self._chunk_size = chunk_size
         self._max_scan_bytes = max_scan_bytes
+        self._max_concurrent_scans = max_concurrent_scans
+        self._queue_wait_seconds = queue_wait_seconds
+        self._scan_slots = semaphore or threading.BoundedSemaphore(max_concurrent_scans)
 
     def _communicate_instream(self, content: bytes) -> str:
+        deadline = time.monotonic() + self._timeout_seconds
         with socket.create_connection((self._host, self._port), timeout=self._timeout_seconds) as sock:
             sock.settimeout(self._timeout_seconds)
             sock.sendall(b"zINSTREAM\x00")
             for offset in range(0, len(content), self._chunk_size):
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError("ClamAV INSTREAM total scan deadline exceeded.")
+                sock.settimeout(remaining)
                 chunk = content[offset : offset + self._chunk_size]
                 sock.sendall(struct.pack("!I", len(chunk)) + chunk)
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError("ClamAV INSTREAM total scan deadline exceeded.")
+            sock.settimeout(remaining)
             sock.sendall(b"\x00\x00\x00\x00")
             chunks: list[bytes] = []
             total_reply = 0
             while total_reply < 4096:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError("ClamAV response deadline exceeded.")
+                sock.settimeout(remaining)
                 part = sock.recv(1024)
                 if not part:
                     break
@@ -145,14 +187,23 @@ class ClamAVMalwareScanner:
                 engine="clamav",
                 detail=f"Payload exceeds maximum ClamAV scan buffer ({self._max_scan_bytes} bytes).",
             )
+        acquired = self._scan_slots.acquire(timeout=self._queue_wait_seconds)
+        if not acquired:
+            return ScanResult(
+                status="scan_failed",
+                engine="clamav",
+                detail="ClamAV scan queue saturated; request rejected fail-closed.",
+            )
         try:
             reply = self._communicate_instream(content).strip()
-        except OSError as exc:
+        except (OSError, ValueError) as exc:
             return ScanResult(
                 status="scan_failed",
                 engine="clamav",
                 detail=f"ClamAV communication failed ({type(exc).__name__}).",
             )
+        finally:
+            self._scan_slots.release()
 
         if reply.endswith("OK"):
             return ScanResult(status="clean", engine="clamav")
@@ -206,8 +257,43 @@ def build_malware_scanner(settings: Settings | None = None) -> MalwareScanner:
             host=cfg.clamav_host,
             port=cfg.clamav_port,
             timeout_seconds=cfg.clamav_timeout_seconds,
+            max_scan_bytes=min(max(cfg.max_upload_bytes, 1), 25 * 1024 * 1024),
+            max_concurrent_scans=cfg.clamav_max_concurrent_scans,
+            queue_wait_seconds=cfg.clamav_queue_wait_seconds,
+            semaphore=get_shared_scan_semaphore(
+                cfg.clamav_host,
+                cfg.clamav_port,
+                cfg.clamav_max_concurrent_scans,
+            ),
         )
     return DevNoOpMalwareScanner()
+
+
+class _AsyncChunkReader(Protocol):
+    async def read(self, size: int = -1) -> bytes: ...
+
+
+async def read_upload_bounded(
+    upload: _AsyncChunkReader,
+    max_bytes: int,
+    chunk_size: int = 65536,
+) -> bytes:
+    """Stream an uploaded file in bounded chunks, rejecting oversized payloads before buffering."""
+    if max_bytes <= 0:
+        raise ValidationDomainError("Maximum upload limit must be positive.")
+    chunks: list[bytes] = []
+    total = 0
+    while True:
+        chunk = await upload.read(chunk_size)
+        if not chunk:
+            break
+        total += len(chunk)
+        if total > max_bytes:
+            raise ValidationDomainError(
+                f"Uploaded file exceeds maximum allowed size of {max_bytes} bytes."
+            )
+        chunks.append(chunk)
+    return b"".join(chunks)
 
 
 def validate_upload(

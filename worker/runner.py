@@ -8,7 +8,7 @@ import logging
 import signal
 import time
 
-from sqlalchemy import select
+from sqlalchemy import select, update
 from sqlalchemy.orm import Session, sessionmaker
 
 from backend.app.ai.providers.factory import build_ai_provider
@@ -17,9 +17,12 @@ from backend.app.core.logging import configure_logging
 from backend.app.core.metrics import metrics_registry
 from backend.app.db.base import utc_now
 from backend.app.db.session import create_db_engine, create_session_factory, tenant_transaction
+from backend.app.integrations.storage import build_object_storage
 from backend.app.models.operations import BackgroundJob
 from backend.app.models.tenancy import Organization, Project, ProjectMember
 from backend.app.security.rbac import PROJECT_WRITE_ROLES
+from backend.app.security.uploads import build_malware_scanner
+from backend.app.services.document_service import run_document_version_scan
 from backend.app.services.knowledge_service import extract_claims_from_source
 
 logger = logging.getLogger("inherit.worker")
@@ -98,7 +101,7 @@ def process_single_job(
         )
         if job is None:
             return "not_found"
-        if job.status in {"succeeded", "cancelled"}:
+        if job.status in {"succeeded", "cancelled", "failed", "running"}:
             return job.status
         if job.attempt_count >= job.max_attempts:
             job.status = "failed"
@@ -106,10 +109,26 @@ def process_single_job(
             job.safe_error_message = "Job exceeded bounded retry limit."
             return "failed"
 
-        job.status = "running"
-        job.attempt_count += 1
-        job.started_at = utc_now()
+        claimed_at = utc_now()
+        claim_result = db.execute(
+            update(BackgroundJob)
+            .where(
+                BackgroundJob.id == job_id,
+                BackgroundJob.organization_id == organization_id,
+                BackgroundJob.status.in_(("queued", "retry_scheduled")),
+                BackgroundJob.attempt_count < BackgroundJob.max_attempts,
+            )
+            .values(
+                status="running",
+                attempt_count=BackgroundJob.attempt_count + 1,
+                started_at=claimed_at,
+            )
+        )
+        if claim_result.rowcount != 1:
+            db.refresh(job)
+            return job.status
         db.flush()
+        db.refresh(job)
 
         logger.info(
             "worker_job_started",
@@ -124,54 +143,108 @@ def process_single_job(
             },
         )
 
+        deferred_scan_retry = False
         try:
-            payload = json.loads(job.payload_json or "{}")
-            if job.job_type == "extract_source_knowledge":
-                if not job.project_id:
-                    raise ValueError("Job missing required project_id.")
-                project = db.scalar(
-                    select(Project).where(
-                        Project.organization_id == job.organization_id,
-                        Project.id == job.project_id,
+            # Isolate domain writes in a SAVEPOINT so mid-job crashes roll back cleanly
+            # while still recording attempt_count and failure metadata on the job row.
+            with db.begin_nested():
+                payload = json.loads(job.payload_json or "{}")
+                if job.job_type == "extract_source_knowledge":
+                    if not job.project_id:
+                        raise ValueError("Job missing required project_id.")
+                    project = db.scalar(
+                        select(Project).where(
+                            Project.organization_id == job.organization_id,
+                            Project.id == job.project_id,
+                        )
                     )
-                )
-                if project is None or project.status != "active":
-                    raise ValueError("Target project is missing or inactive.")
-                actor_user_id = str(payload.get("actor_user_id", "")).strip()
-                source_id = str(payload.get("source_id", "")).strip()
-                if not actor_user_id or not source_id:
-                    raise ValueError("Job payload missing actor_user_id or source_id.")
+                    if project is None or project.status != "active":
+                        raise ValueError("Target project is missing or inactive.")
+                    actor_user_id = str(payload.get("actor_user_id", "")).strip()
+                    source_id = str(payload.get("source_id", "")).strip()
+                    if not actor_user_id or not source_id:
+                        raise ValueError("Job payload missing actor_user_id or source_id.")
 
-                # Re-verify active project write membership at execution time
-                member = db.scalar(
-                    select(ProjectMember).where(
-                        ProjectMember.organization_id == job.organization_id,
-                        ProjectMember.project_id == job.project_id,
-                        ProjectMember.user_id == actor_user_id,
+                    # Re-verify active project write membership at execution time
+                    member = db.scalar(
+                        select(ProjectMember).where(
+                            ProjectMember.organization_id == job.organization_id,
+                            ProjectMember.project_id == job.project_id,
+                            ProjectMember.user_id == actor_user_id,
+                        )
                     )
-                )
-                if member is None or member.role not in PROJECT_WRITE_ROLES:
-                    raise PermissionError("Actor no longer holds project write access.")
+                    if member is None or member.role not in PROJECT_WRITE_ROLES:
+                        raise PermissionError("Actor no longer holds project write access.")
 
-                provider = build_ai_provider()
-                asyncio.run(
-                    extract_claims_from_source(
+                    provider = build_ai_provider()
+                    asyncio.run(
+                        extract_claims_from_source(
+                            db=db,
+                            provider=provider,
+                            organization_id=job.organization_id,
+                            project_id=job.project_id,
+                            source_id=source_id,
+                            actor_user_id=actor_user_id,
+                        )
+                    )
+                elif job.job_type == "scan_document_version":
+                    if not job.project_id:
+                        raise ValueError("Job missing required project_id.")
+                    project = db.scalar(
+                        select(Project).where(
+                            Project.organization_id == job.organization_id,
+                            Project.id == job.project_id,
+                        )
+                    )
+                    if project is None or project.status != "active":
+                        raise ValueError("Target project is missing or inactive.")
+                    actor_user_id = str(payload.get("actor_user_id", "")).strip()
+                    document_id = str(payload.get("document_id", "")).strip()
+                    version_number = int(payload.get("version_number", 0))
+                    if not actor_user_id or not document_id or version_number < 1:
+                        raise ValueError("Scan job missing actor_user_id, document_id, or version_number.")
+                    member = db.scalar(
+                        select(ProjectMember).where(
+                            ProjectMember.organization_id == job.organization_id,
+                            ProjectMember.project_id == job.project_id,
+                            ProjectMember.user_id == actor_user_id,
+                        )
+                    )
+                    if member is None or member.role not in PROJECT_WRITE_ROLES:
+                        raise PermissionError("Actor no longer holds project write access.")
+                    cfg = get_settings()
+                    scanned = run_document_version_scan(
                         db=db,
-                        provider=provider,
+                        storage=build_object_storage(cfg),
                         organization_id=job.organization_id,
                         project_id=job.project_id,
-                        source_id=source_id,
+                        document_id=document_id,
+                        version_number=version_number,
+                        scanner=build_malware_scanner(cfg),
                         actor_user_id=actor_user_id,
+                        is_retry=bool(payload.get("is_retry", False)) or job.attempt_count > 1,
                     )
-                )
-            else:
-                raise ValueError(f"Unsupported job_type '{job.job_type}'.")
+                    if scanned.scan_status == "scan_failed":
+                        deferred_scan_retry = True
+                else:
+                    raise ValueError(f"Unsupported job_type '{job.job_type}'.")
 
-            job.status = "succeeded"
-            job.completed_at = utc_now()
-            job.error_category = None
-            job.safe_error_message = None
-            metrics_registry.increment("worker_jobs_succeeded_total")
+            if deferred_scan_retry:
+                job.error_category = "MalwareScannerUnavailable"
+                if job.attempt_count < job.max_attempts:
+                    job.status = "retry_scheduled"
+                    job.safe_error_message = "Malware scan failed closed; retry scheduled."
+                else:
+                    job.status = "failed"
+                    job.safe_error_message = "Malware scan failed closed after maximum retry attempts."
+                job.completed_at = utc_now()
+                metrics_registry.increment("worker_jobs_failed_total")
+            else:
+                job.status = "succeeded"
+                job.completed_at = utc_now()
+                job.error_category = None
+                job.safe_error_message = None
+                metrics_registry.increment("worker_jobs_succeeded_total")
         except PermissionError:
             job.error_category = "PermissionError"
             job.safe_error_message = "Actor authorization revoked before job execution."
@@ -252,18 +325,19 @@ def claim_and_process_next_job(
     for org_id in org_ids:
         next_job_id: str | None = None
         with tenant_transaction(session_factory, org_id) as db:
-            candidates = list(
-                db.scalars(
-                    select(BackgroundJob)
-                    .where(
-                        BackgroundJob.organization_id == org_id,
-                        BackgroundJob.status.in_(("queued", "retry_scheduled")),
-                        BackgroundJob.attempt_count < BackgroundJob.max_attempts,
-                    )
-                    .order_by(BackgroundJob.created_at.asc())
-                    .limit(10)
-                ).all()
+            stmt = (
+                select(BackgroundJob)
+                .where(
+                    BackgroundJob.organization_id == org_id,
+                    BackgroundJob.status.in_(("queued", "retry_scheduled")),
+                    BackgroundJob.attempt_count < BackgroundJob.max_attempts,
+                )
+                .order_by(BackgroundJob.created_at.asc())
+                .limit(10)
             )
+            if db.bind is not None and db.bind.dialect.name == "postgresql":
+                stmt = stmt.with_for_update(skip_locked=True)
+            candidates = list(db.scalars(stmt).all())
             for candidate in candidates:
                 if _is_retry_eligible(
                     candidate,
@@ -280,15 +354,21 @@ def claim_and_process_next_job(
 def run_worker_loop(
     session_factory: sessionmaker[Session] | None = None,
     *,
-    poll_interval_seconds: float = 2.0,
+    poll_interval_seconds: float | None = None,
     max_iterations: int | None = None,
 ) -> int:
     """Run the tenant-safe worker loop until SIGTERM/SIGINT or max_iterations."""
     settings = get_settings()
     configure_logging(settings.inherit_log_level)
+    effective_poll_interval = (
+        settings.worker_poll_interval_seconds
+        if poll_interval_seconds is None
+        else poll_interval_seconds
+    )
+    created_engine = None
     if session_factory is None:
-        engine = create_db_engine(settings.database_url, settings=settings)
-        session_factory = create_session_factory(engine)
+        created_engine = create_db_engine(settings.database_url, settings=settings)
+        session_factory = create_session_factory(created_engine)
 
     stop_requested = False
 
@@ -306,17 +386,21 @@ def run_worker_loop(
     processed = 0
     iterations = 0
     logger.info("worker_started")
-    while not stop_requested:
-        if max_iterations is not None and iterations >= max_iterations:
-            break
-        iterations += 1
-        outcome = claim_and_process_next_job(session_factory)
-        if outcome is not None:
-            processed += 1
-            continue
-        if max_iterations is not None and iterations >= max_iterations:
-            break
-        time.sleep(poll_interval_seconds)
+    try:
+        while not stop_requested:
+            if max_iterations is not None and iterations >= max_iterations:
+                break
+            iterations += 1
+            outcome = claim_and_process_next_job(session_factory)
+            if outcome is not None:
+                processed += 1
+                continue
+            if max_iterations is not None and iterations >= max_iterations:
+                break
+            time.sleep(effective_poll_interval)
+    finally:
+        if created_engine is not None:
+            created_engine.dispose()
 
     logger.info("worker_stopped", extra={"extra_fields": {"processed": processed}})
     return processed

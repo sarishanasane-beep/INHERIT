@@ -2,15 +2,18 @@
 
 from __future__ import annotations
 
+import json
 import re
 
 from pydantic import BaseModel, ConfigDict
-from sqlalchemy import select
+from sqlalchemy import String, and_, cast, select
 from sqlalchemy.orm import Session
 
 from backend.app.models.collaboration import Conversation, Message, Task
 from backend.app.models.knowledge import (
     CodeComponent,
+    Document,
+    DocumentVersion,
     KnowledgeFact,
     OpenQuestion,
     SourceRecordModel,
@@ -87,6 +90,49 @@ def _score_text(query_tokens: list[str], text: str) -> int:
     return sum(1 for tok in query_tokens if tok in doc_tokens)
 
 
+def _is_source_retrieval_allowed(
+    src: SourceRecordModel,
+    doc: Document | None,
+    ver: DocumentVersion | None,
+) -> bool:
+    """Allow non-document knowledge while blocking deleted, superseded, unclean, or tampered documents."""
+    if src.processing_status == "source_document_deleted":
+        return False
+    if doc is None:
+        # Document-typed sources carrying an external_ref whose Document is missing/deleted fail closed.
+        if src.source_type in {"architecture_doc", "overview"} and src.external_ref is not None:
+            return False
+        return True
+    if (
+        doc.scan_status != "clean"
+        or not doc.scan_checksum
+        or doc.scan_checksum != doc.checksum
+    ):
+        return False
+    if (
+        ver is None
+        or ver.version_number != doc.current_version
+        or ver.scan_status != "clean"
+        or not ver.scan_checksum
+        or ver.scan_checksum != ver.checksum
+        or ver.checksum != doc.checksum
+    ):
+        return False
+    return True
+
+
+def _parse_json_id_list(raw: str | None) -> list[str]:
+    if not raw:
+        return []
+    try:
+        parsed = json.loads(raw)
+    except ValueError:
+        return []
+    if not isinstance(parsed, list):
+        return []
+    return [str(item) for item in parsed if isinstance(item, str)]
+
+
 def search_project_knowledge(
     db: Session,
     organization_id: str,
@@ -96,17 +142,44 @@ def search_project_knowledge(
     limit: int = 12,
     include_private_user_ai: bool = False,
 ) -> list[RetrievalHit]:
-    """Search permitted project records without leaking private or cross-tenant data."""
+    """Search permitted project records without leaking private, quarantined, or cross-tenant data."""
     tokens = _tokenize(query)
     hits: list[RetrievalHit] = []
 
-    sources = db.scalars(
-        select(SourceRecordModel).where(
+    source_rows = db.execute(
+        select(SourceRecordModel, Document, DocumentVersion)
+        .outerjoin(
+            Document,
+            and_(
+                Document.organization_id == SourceRecordModel.organization_id,
+                Document.project_id == SourceRecordModel.project_id,
+                Document.id == SourceRecordModel.external_ref,
+            ),
+        )
+        .outerjoin(
+            DocumentVersion,
+            and_(
+                DocumentVersion.organization_id == Document.organization_id,
+                DocumentVersion.project_id == Document.project_id,
+                DocumentVersion.document_id == Document.id,
+                cast(DocumentVersion.version_number, String) == SourceRecordModel.version,
+            ),
+        )
+        .where(
             SourceRecordModel.organization_id == organization_id,
             SourceRecordModel.project_id == project_id,
         )
     ).all()
-    for src in sources:
+
+    blocked_source_ids: set[str] = set()
+    seen_source_ids: set[str] = set()
+    for src, doc, ver in source_rows:
+        if src.id in seen_source_ids:
+            continue
+        seen_source_ids.add(src.id)
+        if not _is_source_retrieval_allowed(src, doc, ver):
+            blocked_source_ids.add(src.id)
+            continue
         score = _score_text(tokens, f"{src.title} {src.content}")
         if score > 0:
             hits.append(
@@ -128,6 +201,9 @@ def search_project_knowledge(
         )
     ).all()
     for fact in facts:
+        referenced_sources = set(_parse_json_id_list(fact.source_ids_json))
+        if referenced_sources & blocked_source_ids:
+            continue
         score = _score_text(tokens, f"{fact.claim_text} {fact.supporting_text}")
         if score > 0:
             hits.append(

@@ -1,0 +1,25 @@
+# INHERIT Staging Reverse Proxy (Caddy 2 native host service)
+# Replace <STAGING_API_DOMAIN> with your actual API DNS name before enabling TLS.
+# Exposes only HTTPS (443) and HTTP->HTTPS redirect (80) to private backend on 127.0.0.1:8000.
+
+<STAGING_API_DOMAIN> {
+    encode zstd gzip
+
+    # Enforce strict body ceiling aligned with MAX_UPLOAD_BYTES=10 MiB + multipart overhead
+    request_body {
+        max_size 11MB
+    }
+
+    header {
+        Strict-Transport-Security "max-age=31536000; includeSubDomains"
+        X-Content-Type-Options "nosniff"
+        X-Frame-Options "DENY"
+        Referrer-Policy "strict-origin-when-cross-origin"
+        -Server
+    }
+
+    reverse_proxy 127.0.0.1:8000 {
+        header_up X-Real-IP {remote_host}
+        header_up X-Forwarded-Proto {scheme}
+    }
+}

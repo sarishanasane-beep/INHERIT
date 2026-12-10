@@ -2,6 +2,15 @@
 
 > [!IMPORTANT]
 > No cloud accounts, resources, domains, or subscriptions have been provisioned or purchased. Pricing tiers vary by region and date — **confirm current provider pricing and free-tier/trial terms directly on vendor pages before provisioning**.
+>
+> **Updated 2026-12-10 (Prompt 12.2 Consolidation):** Historical comparisons below are preserved. Refer to [POST_PROMPT_12_2_FINAL_INFRASTRUCTURE_AUDIT.md](file:///D:/Projects/INHERIT/docs/reports/POST_PROMPT_12_2_FINAL_INFRASTRUCTURE_AUDIT.md) and [FINAL_STAGING_ARCHITECTURE_PROMPT_12_2.md](file:///D:/Projects/INHERIT/docs/deployment/FINAL_STAGING_ARCHITECTURE_PROMPT_12_2.md) as the authoritative Prompt 12.2 baseline.
+>
+> **Updated 2026-12-09 (Prompt 12 Budget & ClamAV RAM Research):** See [PROVIDER_COMPARISON_PROMPT_12.md](file:///D:/Projects/INHERIT/docs/deployment/PROVIDER_COMPARISON_PROMPT_12.md), [STAGING_COST_MODEL_PROMPT_12.md](file:///D:/Projects/INHERIT/docs/deployment/STAGING_COST_MODEL_PROMPT_12.md), and [STAGING_ARCHITECTURE_PROMPT_12.md](file:///D:/Projects/INHERIT/docs/deployment/STAGING_ARCHITECTURE_PROMPT_12.md) for current ₹0–₹1,000/month INR cost modeling and updated compute/database tradeoffs.
+>
+> - **Previously Considered Options (Pre-Budget Audit):** Railway, Render, Fly.io, AWS ECS, Cloud Run (still valid technically when budget rises above `₹2,200–₹6,000/mo`, e.g., Option C reliability fallback).
+> - **Newly Researched Options & Crucial Finding:** Official ClamAV documentation requires `3–4 GiB` RAM default (`1.5–2 GiB` absolute minimum with `ConcurrentDatabaseReload=no`), causing Render Starter (`512 MB` = `$7/mo`) to OOM and Render Standard (`2 GB` = `$25/mo`) / Railway 24/7 `2 GB` (`~$20/mo`) to exceed `₹1,000/month`. Furthermore, `worker/runner.py`'s `2s` polling exhausts Neon Free's `100 CU-hours/mo` cap unless polling cadence is increased.
+> - **Current Recommendation (Under ₹1,000/mo):** **Hetzner Cloud `CX23` (`4 GB` RAM EU @ `€5.99/mo` ≈ `₹727/mo` w/ 18% IGST & forex) running FastAPI + Worker + private ClamAV**, paired with free tiers of **Supabase (`ap-south-1` Mumbai, + nightly `pg_dump` to R2)**, **Cloudflare R2**, **Cloudflare Pages**, and **Auth0 OIDC** (or **Oracle Always Free `12 GB` ARM** at `₹0` if capacity is obtainable).
+> - **Unverified Assumptions:** Live EU-to-Mumbai `CX23` latency, Hetzner India KYC processing turnaround, and BharatCode multi-tenant SaaS legal authorization (Gate G6).
 
 ---
 
@@ -28,7 +37,7 @@ INHERIT runs as a clean modular monolith with:
 | **AWS (ECS Fargate + RDS + S3)** | High (VPC, IAM, ALB, ECS task defs, NAT/endpoints) | Enterprise-grade VPC isolation, KMS, IAM roles without static keys | Over-engineered for initial private beta staging; migrate later when scale justifies | *Verify current provider pricing* |
 | **Google Cloud Run** | Low–Medium | Requires VPC connector/sidecar or Cloud Tasks for worker (`worker.runner` loop is better suited to always-on container or job polling) | Less natural fit for `clamd` persistent daemon + polling worker | *Verify current provider pricing* |
 
-**Recommended Minimal Staging Runtime:** **Railway** or **Render** (2 Docker services from `Dockerfile.backend`: `backend` web + `worker` background process, plus private `clamav` container), reserving AWS/GCP for later growth.
+**Previously Considered Minimal PaaS Runtime (Pre-Prompt 12, >₹1,000/mo):** **Railway** or **Render** (2 Docker services + private ClamAV container; deferred above due to `~₹2,200–₹2,800+/mo` ClamAV RAM cost). **Current Sub-₹1,000/mo Recommendation:** See [PROVIDER_COMPARISON_PROMPT_12.md](file:///D:/Projects/INHERIT/docs/deployment/PROVIDER_COMPARISON_PROMPT_12.md) (**Hetzner `CX23` `4 GB`** or **Oracle Always Free ARM `12 GB`**).
 
 ---
 

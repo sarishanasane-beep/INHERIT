@@ -4,10 +4,11 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 
-from sqlalchemy import select
+from sqlalchemy import and_, select
 from sqlalchemy.orm import Session
 
 from backend.app.core.errors import ForbiddenError, NotFoundError
+from backend.app.core.logging import org_id_ctx
 from backend.app.db.session import set_tenant_context
 from backend.app.models.handover import HandoverAccessGrant
 from backend.app.models.tenancy import OrganizationMember, Project, ProjectMember, User
@@ -73,17 +74,39 @@ def require_project_member(
     user: User,
     allowed_roles: set[str] | None = None,
 ) -> ProjectMember:
-    """Verify explicit project membership (org ownership alone does NOT grant access)."""
-    require_org_member(db, organization_id, user)
-    require_project_in_org(db, organization_id, project_id)
+    """Bind tenant context once and verify org, project, and explicit project role in one SQL query."""
+    org_id_ctx.set(organization_id)
+    set_tenant_context(db, organization_id)
 
-    membership = db.scalar(
-        select(ProjectMember).where(
-            ProjectMember.organization_id == organization_id,
-            ProjectMember.project_id == project_id,
-            ProjectMember.user_id == user.id,
+    row = db.execute(
+        select(OrganizationMember, Project, ProjectMember)
+        .select_from(OrganizationMember)
+        .outerjoin(
+            Project,
+            and_(
+                Project.organization_id == OrganizationMember.organization_id,
+                Project.id == project_id,
+            ),
         )
-    )
+        .outerjoin(
+            ProjectMember,
+            and_(
+                ProjectMember.organization_id == OrganizationMember.organization_id,
+                ProjectMember.project_id == Project.id,
+                ProjectMember.user_id == OrganizationMember.user_id,
+            ),
+        )
+        .where(
+            OrganizationMember.organization_id == organization_id,
+            OrganizationMember.user_id == user.id,
+        )
+    ).first()
+
+    if row is None:
+        raise NotFoundError("Organization not found or access denied.")
+    _, project, membership = row
+    if project is None:
+        raise NotFoundError("Project not found in organization.")
     if membership is None:
         raise ForbiddenError(
             "Explicit project membership is required to access project content."

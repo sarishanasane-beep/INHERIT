@@ -112,6 +112,8 @@ class S3ObjectStorage(ObjectStorage):
         bucket: str,
         region: str = "us-east-1",
         endpoint_url: str | None = None,
+        access_key_id: str | None = None,
+        secret_access_key: str | None = None,
         kms_key_id: str | None = None,
         use_ssl: bool = True,
         signed_url_expiry_seconds: int = 120,
@@ -135,16 +137,21 @@ class S3ObjectStorage(ObjectStorage):
         else:
             try:
                 import boto3  # type: ignore[import-not-found]
+                from botocore.config import Config  # type: ignore[import-not-found]
             except ImportError as exc:
                 raise RuntimeError(
                     "boto3 is required when STORAGE_BACKEND=s3 (install with `pip install .[s3]`)."
                 ) from exc
-            self._client = boto3.client(
-                "s3",
-                region_name=self._region,
-                endpoint_url=self._endpoint_url,
-                use_ssl=self._use_ssl,
-            )
+            client_kwargs: dict[str, _Any] = {
+                "region_name": self._region,
+                "endpoint_url": self._endpoint_url,
+                "use_ssl": self._use_ssl,
+                "config": Config(signature_version="s3v4"),
+            }
+            if (access_key_id or "").strip() and (secret_access_key or "").strip():
+                client_kwargs["aws_access_key_id"] = access_key_id.strip()
+                client_kwargs["aws_secret_access_key"] = secret_access_key.strip()
+            self._client = boto3.client("s3", **client_kwargs)
 
     @staticmethod
     def _object_key(organization_id: str, storage_key: str) -> str:
@@ -277,6 +284,8 @@ def _build_s3_storage(cfg: Settings) -> S3ObjectStorage:
         bucket=cfg.s3_bucket,
         region=cfg.s3_region,
         endpoint_url=cfg.s3_endpoint_url or None,
+        access_key_id=cfg.s3_access_key_id or None,
+        secret_access_key=cfg.s3_secret_access_key or None,
         kms_key_id=cfg.s3_kms_key_id or None,
         use_ssl=cfg.s3_use_ssl,
         signed_url_expiry_seconds=cfg.s3_signed_url_expiry_seconds,

@@ -41,6 +41,7 @@ frontend/dist/
 frontend/playwright-report/
 frontend/test-results/
 .e2e_tmp/
+*.tsbuildinfo
 
 # Local logs and temporary generated outputs
 logs/
