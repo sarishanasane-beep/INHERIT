@@ -22,7 +22,7 @@ FastAPI Backend (Modular Monolith)
    ├── repositories/(Tenant-scoped data access)
    ├── services/    (Business logic: orgs, projects, tasks, docs, knowledge, handover)
    ├── api/v1/      (Versioned REST routers + Pydantic request/response schemas)
-   ├── ai/          (AIProvider abstraction, prompts, span_validator, extraction, retrieval, evaluation)
+   ├── ai/          (AIProvider abstraction, prompts, span_validator, extraction, retrieval, assistant/ orchestration, evaluation)
    ├── ingestion/   (Deterministic parsers for PDF/DOCX/TXT/MD/CSV + bounded offset chunking)
    └── integrations/(Object storage abstraction, public GitHub URL-validated sync)
    |

@@ -14,6 +14,12 @@
   - `tasks`, `conversations`, `documents`, `decisions`, `questions`, `code-map`, `knowledge`, `assistant`, `member-cards`, `handovers`, `integrations`
 - Notifications: `/api/v1/notifications`
 
+## 3. Prompt 14 — Assistant & Provenance Endpoints
+
+- `POST /api/v1/organizations/{organization_id}/projects/{project_id}/assistant/ask` accepts optional `conversation_id`, `question`, and optional `idempotency_key` (enforced per project/user/conversation; replays without duplicate billing), returning enriched grounded metadata: `answer`, `abstained`, `support_classification` (`directly_supported`, `partially_supported`, `ai_generated_interpretation`, `conflicting_evidence`, `insufficient_evidence`), `uncertainty_note`, `citations`, `claims`, `follow_up_prompts`, `semantic_support_proven` (always `false`), `evidence_count`, and `replayed`.
+- `GET /api/v1/organizations/{organization_id}/projects/{project_id}/assistant/conversations/{conversation_id}/citations/{record_id}` re-validates conversation access (`owner_user_id` privacy for `private_ai` threads), project membership, and current source validity (marking superseded/quarantined/deleted/unreadable records safely rather than leaking stale private source bodies).
+- `GET /api/v1/organizations/{organization_id}/projects/{project_id}/assistant/diagnostics` (strictly disabled outside `development`/`test` via `404`) exposes non-secret planner intent, candidate counts, exclusion counts, and timing breakdowns for local debugging.
+
 ## 2. Request, Response, and Error Standards
 
 - **Request ID:** Every response includes `X-Request-ID` propagated into structured logs.

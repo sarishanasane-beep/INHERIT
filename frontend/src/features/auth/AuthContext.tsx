@@ -58,6 +58,12 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     sessionStorage.removeItem(STORAGE_USER_KEY);
     sessionStorage.removeItem(LEGACY_TOKEN_KEY);
     sessionStorage.removeItem(LEGACY_USER_KEY);
+    for (let i = sessionStorage.length - 1; i >= 0; i -= 1) {
+      const k = sessionStorage.key(i);
+      if (k && k.startsWith("inherit_assistant_convo_")) {
+        sessionStorage.removeItem(k);
+      }
+    }
     setToken(null);
     setUser(null);
   }

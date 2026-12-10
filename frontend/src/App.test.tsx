@@ -505,4 +505,187 @@ describe("INHERIT Frontend", () => {
     expect(await screen.findByRole("button", { name: /sign in/i })).toBeInTheDocument();
     expect(screen.queryByText("Runbook CSV")).not.toBeInTheDocument();
   });
+
+  it("supports assistant empty state prompts, Enter submit, error retry preserving draft, expandable citations, and claim breakdown", async () => {
+    sessionStorage.setItem("inherit_dev_token", "tok-admin");
+    sessionStorage.setItem(
+      "inherit_dev_user",
+      JSON.stringify({ id: "u-1", email: "lead@example.com", display_name: "Lead" })
+    );
+
+    let askAttempts = 0;
+    const savedMessages: Record<string, unknown>[] = [];
+    const fetchMock = vi.fn((url: string, init?: RequestInit) => {
+      if (url.endsWith("/organizations")) {
+        return mockJsonResponse([
+          { id: "org-1", name: "PulseBridge", slug: "pulsebridge", owner_user_id: "u-1", ai_daily_token_limit: 100000, role: "org_owner" },
+        ]);
+      }
+      if (url.endsWith("/organizations/org-1/projects")) {
+        return mockJsonResponse([
+          { id: "proj-1", organization_id: "org-1", name: "Telemetry", slug: "telemetry", description: "Desc", goals: "", tech_stack: "FastAPI", status: "active", repository_url: null, role: "project_owner" },
+        ]);
+      }
+      if (url.endsWith("/assistant/conversations")) {
+        return mockJsonResponse(
+          savedMessages.length > 0
+            ? [{ id: "c-1", organization_id: "org-1", project_id: "proj-1", title: "Gateway", visibility: "private_ai", owner_user_id: "u-1", created_at: "2026-12-10T00:00:00Z" }]
+            : []
+        );
+      }
+      if (url.endsWith("/conversations/c-1/messages")) {
+        return mockJsonResponse(savedMessages);
+      }
+      if (url.endsWith("/assistant/ask") && init?.method === "POST") {
+        askAttempts += 1;
+        if (askAttempts === 1) {
+          return mockJsonResponse(
+            { error: { code: "ai_unavailable", message: "AI service temporarily unreachable." } },
+            503
+          );
+        }
+        const reply = {
+          conversation_id: "c-1",
+          message_id: "m-2",
+          answer: "Grounded summary from permitted project evidence: Ingress uses mTLS on port 8443.",
+          uncertainty_note: "Supported by project evidence: deterministic span checks applied.",
+          uncertainty_classification: "directly_supported",
+          uncertainty_label: "Supported by project evidence",
+          abstained: false,
+          claims: [
+            {
+              claim_text: "[ev_1] Observed record — Gateway Spec: Ingress uses mTLS on port 8443.",
+              support_classification: "directly_supported",
+              evidence_ids: ["ev_1"],
+              citation_record_ids: ["src-1"],
+              semantic_support_assessed: false,
+            },
+          ],
+          follow_up_questions: ["Check ADR-10 for RLS rationale?"],
+          citations: [
+            {
+              evidence_id: "ev_1",
+              record_type: "source",
+              record_id: "src-1",
+              title: "Gateway Spec",
+              location_label: "Page 2",
+              origin: "observed_in_record",
+              validation_status: "verified_against_source",
+              document_id: "doc-1",
+            },
+          ],
+        };
+        savedMessages.push(
+          { id: "m-1", conversation_id: "c-1", author_user_id: "u-1", role: "user", content: "What has been built and what is the tech stack?", citations: [], shared_to_project: false, created_at: "2026-12-10T00:00:00Z" },
+          {
+            id: "m-2",
+            conversation_id: "c-1",
+            author_user_id: null,
+            role: "assistant",
+            content: reply.answer,
+            uncertainty_note: reply.uncertainty_note,
+            uncertainty_classification: reply.uncertainty_classification,
+            uncertainty_label: reply.uncertainty_label,
+            abstained: false,
+            claims: reply.claims,
+            follow_up_questions: reply.follow_up_questions,
+            citations: reply.citations,
+            shared_to_project: false,
+            created_at: "2026-12-10T00:00:01Z",
+          }
+        );
+        return mockJsonResponse(reply, 201);
+      }
+      if (url.endsWith("/assistant/conversations/c-1/citations/src-1")) {
+        return mockJsonResponse({
+          record_type: "source",
+          record_id: "src-1",
+          title: "Gateway Spec",
+          source_content: "Ingress uses mTLS on port 8443.",
+          chunk_content: "[Page 2]\nIngress uses mTLS on port 8443.",
+          page_number: 2,
+          start_char: 0,
+          end_char: 42,
+        });
+      }
+      return mockJsonResponse([]);
+    });
+
+    vi.stubGlobal("fetch", fetchMock);
+    render(<App />);
+
+    expect(await screen.findByText("Telemetry")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: /ai assistant/i }));
+
+    // Starter prompt populates input
+    fireEvent.click(await screen.findByRole("button", { name: /what has been built and what is the tech stack/i }));
+    const box = screen.getByPlaceholderText(/ask a question/i) as HTMLTextAreaElement;
+    expect(box.value).toContain("What has been built");
+
+    // Enter triggers submit -> first attempt returns 503 & shows Retry Last Question preserving draft
+    fireEvent.keyDown(box, { key: "Enter", shiftKey: false });
+    expect(await screen.findByRole("button", { name: /retry last question/i })).toBeInTheDocument();
+    expect(box.value).toContain("What has been built");
+
+    // Retry succeeds -> renders descriptive uncertainty, claim breakdown, expandable citation & follow-up
+    fireEvent.click(screen.getByRole("button", { name: /retry last question/i }));
+    fireEvent.click(await screen.findByRole("button", { name: /show claim breakdown/i }));
+    expect(screen.getAllByText(/supported by project evidence/i).length).toBeGreaterThanOrEqual(1);
+    expect(await screen.findByText(/Observed record — Gateway Spec/i)).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: /\[source\] Gateway Spec/i }));
+    expect(await screen.findByText(/verified excerpt/i)).toBeInTheDocument();
+    expect(await screen.findByText(/chars 0-42 \| Page 2/i)).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: /follow-up: Check ADR-10/i }));
+    expect((screen.getByPlaceholderText(/ask a question/i) as HTMLTextAreaElement).value).toBe("Check ADR-10 for RLS rationale?");
+
+    // Signing out clears inherit_assistant_convo_* session keys and returns to login screen
+    sessionStorage.setItem("inherit_assistant_convo_/organizations/org-1/projects/proj-1", "c-1");
+    fireEvent.click(screen.getByTitle(/sign out/i));
+    expect(await screen.findByRole("button", { name: /sign in/i })).toBeInTheDocument();
+    expect(sessionStorage.getItem("inherit_assistant_convo_/organizations/org-1/projects/proj-1")).toBeNull();
+  });
+
+  it("clears failed assistant draft retry state when switching projects", async () => {
+    sessionStorage.setItem("inherit_auth_token", "t-switch");
+    sessionStorage.setItem("inherit_auth_user", JSON.stringify({ id: "u-1", email: "a@b.com", display_name: "Alice" }));
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        if (url.endsWith("/organizations")) {
+          return mockJsonResponse([{ id: "org-1", name: "Acme", slug: "acme", role: "org_owner" }]);
+        }
+        if (url.endsWith("/organizations/org-1/projects")) {
+          return mockJsonResponse([
+            { id: "proj-1", organization_id: "org-1", name: "Alpha", slug: "alpha", description: "", status: "active", role: "project_owner" },
+            { id: "proj-2", organization_id: "org-1", name: "Beta", slug: "beta", description: "", status: "active", role: "project_owner" },
+          ]);
+        }
+        if (url.includes("/assistant/ask") && init?.method === "POST") {
+          return mockJsonResponse({ error: { message: "Temporary failure" } }, 503);
+        }
+        if (url.endsWith("/overview")) {
+          return mockJsonResponse({ project: { name: "Alpha", description: "", tech_stack: "", your_role: "project_owner" }, counts: {} });
+        }
+        return mockJsonResponse([]);
+      })
+    );
+
+    render(<App />);
+    expect(await screen.findByText("Alpha")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: /ai assistant/i }));
+
+    const box = await screen.findByPlaceholderText(/ask a question/i);
+    fireEvent.change(box, { target: { value: "Alpha secret question" } });
+    fireEvent.keyDown(box, { key: "Enter", shiftKey: false });
+    expect(await screen.findByRole("button", { name: /retry last question/i })).toBeInTheDocument();
+
+    fireEvent.change(screen.getByLabelText("Project"), { target: { value: "proj-2" } });
+    await waitFor(() => {
+      expect(screen.queryByRole("button", { name: /retry last question/i })).not.toBeInTheDocument();
+    });
+    expect((screen.getByPlaceholderText(/ask a question/i) as HTMLTextAreaElement).value).toBe("");
+  });
 });

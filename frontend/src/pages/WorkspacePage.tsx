@@ -462,6 +462,7 @@ export function WorkspacePage() {
                 baseProjectPath={baseProjectPath}
                 onError={setActionError}
                 onNotice={setActionNotice}
+                onNavigateTab={(tab) => setActiveTab(tab)}
               />
             )}
             {activeTab === "decisions" && (

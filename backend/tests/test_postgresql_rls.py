@@ -149,7 +149,7 @@ def test_live_postgresql_rls_non_superuser_isolation() -> None:
     current_proc = subprocess.run(
         [sys.executable, "-m", "alembic", "current"], env=env, capture_output=True, text=True, check=True
     )
-    assert "20261210_0006" in current_proc.stdout
+    assert "20261210_0007" in current_proc.stdout
 
     admin_engine = create_engine(test_postgres_url, pool_pre_ping=True)
     with admin_engine.begin() as conn:
@@ -641,7 +641,7 @@ def test_live_postgresql_rls_non_superuser_isolation() -> None:
             == 404
         )
 
-        # Private AI conversation stays isolated from same-org project member
+        # Private AI conversation stays isolated from same-org project member (messages + citations)
         ask_resp = pg_client.post(
             f"/api/v1/organizations/{org_id}/projects/{proj_id}/assistant/ask",
             json={"question": "What does PG Task persist?"},
@@ -652,6 +652,13 @@ def test_live_postgresql_rls_non_superuser_isolation() -> None:
         assert (
             pg_client.get(
                 f"/api/v1/organizations/{org_id}/projects/{proj_id}/conversations/{convo_id}/messages",
+                headers=hdrs2,
+            ).status_code
+            == 403
+        )
+        assert (
+            pg_client.get(
+                f"/api/v1/organizations/{org_id}/projects/{proj_id}/assistant/conversations/{convo_id}/citations/{task_resp.json()['id']}",
                 headers=hdrs2,
             ).status_code
             == 403

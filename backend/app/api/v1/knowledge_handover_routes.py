@@ -621,24 +621,220 @@ async def ask_assistant(
     )
     activate_tenant_context(db, organization_id)
 
+    from backend.app.ai.assistant.orchestrator import (
+        assistant_idempotency_guard,
+        orchestrate_project_assistant,
+    )
+
     provider = build_ai_provider(settings)
-    convo, msg, hits = await ask_project_assistant(
+    async with assistant_idempotency_guard(
+        organization_id, project_id, current_user.id, payload.idempotency_key
+    ) as clean_idem:
+        turn = await orchestrate_project_assistant(
+            db=db,
+            provider=provider,
+            organization_id=organization_id,
+            project_id=project_id,
+            user_id=current_user.id,
+            question=payload.question,
+            conversation_id=payload.conversation_id,
+            idempotency_key=clean_idem,
+        )
+        response: dict = {
+            "conversation_id": turn.conversation.id,
+            "visibility": turn.conversation.visibility,
+            "message_id": turn.assistant_message.id,
+            "answer": turn.assistant_message.content,
+            "uncertainty_note": turn.assistant_message.uncertainty_note,
+            "uncertainty_classification": turn.uncertainty_classification.value,
+            "uncertainty_label": turn.uncertainty_label,
+            "abstained": turn.abstained,
+            "abstention_reason": turn.abstention_reason,
+            "claims": [c.model_dump() for c in turn.claims],
+            "follow_up_questions": turn.follow_up_questions,
+            "citations": json.loads(turn.assistant_message.citations_json or "[]"),
+            "evidence_count": len(turn.citations) if turn.citations else len(turn.hits),
+            "provider": turn.provider,
+            "model": turn.model,
+            "prompt_version": turn.prompt_version,
+            "idempotent_replay": turn.idempotent_replay,
+        }
+        if settings.inherit_env in {"development", "test"}:
+            response["diagnostics"] = turn.diagnostics.model_dump()
+        if clean_idem:
+            # Commit before releasing the idempotency guard so concurrent requests see the persisted turn cleanly.
+            db.commit()
+    return response
+
+
+@router.get("/assistant/conversations/{conversation_id}/citations/{record_id}")
+def get_assistant_citation_detail(
+    organization_id: str,
+    project_id: str,
+    conversation_id: str,
+    record_id: str,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> dict:
+    """Resolve and re-authorize live source/chunk provenance for an assistant citation."""
+    require_project_member(
+        db, organization_id, project_id, current_user, allowed_roles=PROJECT_STANDARD_ROLES
+    )
+    activate_tenant_context(db, organization_id)
+
+    convo = get_scoped_or_404(
+        db, Conversation, conversation_id, organization_id, project_id, "Conversation not found."
+    )
+    if convo.visibility == "private_ai" and convo.owner_user_id != current_user.id:
+        raise ForbiddenError("Private AI conversation citations are restricted to the conversation owner.")
+
+    msgs = db.scalars(
+        select(Message)
+        .where(
+            Message.organization_id == organization_id,
+            Message.project_id == project_id,
+            Message.conversation_id == convo.id,
+            Message.role == "assistant",
+        )
+        .order_by(Message.created_at.desc())
+    ).all()
+
+    matched_citation: dict | None = None
+    for m in msgs:
+        for cit in json.loads(m.citations_json or "[]"):
+            if cit.get("record_id") == record_id:
+                matched_citation = cit
+                break
+        if matched_citation is not None:
+            break
+
+    if matched_citation is None:
+        raise NotFoundError("Cited record was not found in this conversation.")
+
+    from backend.app.ai.retrieval.keyword_search import _is_source_retrieval_allowed
+
+    src_id = matched_citation.get("source_id") or (
+        record_id if matched_citation.get("record_type") == "source" else None
+    )
+    source_obj: SourceRecordModel | None = None
+    chunk_obj: SourceChunk | None = None
+
+    if matched_citation.get("record_type") == "knowledge_fact":
+        live_fact = db.scalar(
+            select(KnowledgeFact).where(
+                KnowledgeFact.organization_id == organization_id,
+                KnowledgeFact.project_id == project_id,
+                KnowledgeFact.id == record_id,
+            )
+        )
+        if live_fact is None or live_fact.validation_status == "rejected":
+            raise ForbiddenError("Cited knowledge record is rejected or no longer available.")
+
+    if src_id:
+        source_obj = db.scalar(
+            select(SourceRecordModel).where(
+                SourceRecordModel.organization_id == organization_id,
+                SourceRecordModel.project_id == project_id,
+                SourceRecordModel.id == src_id,
+            )
+        )
+        if source_obj is None:
+            raise ForbiddenError("Cited source record is no longer available.")
+        if source_obj is not None:
+            doc = None
+            ver = None
+            if source_obj.external_ref:
+                doc = db.scalar(
+                    select(Document).where(
+                        Document.organization_id == organization_id,
+                        Document.project_id == project_id,
+                        Document.id == source_obj.external_ref,
+                    )
+                )
+                if doc is not None:
+                    ver = db.scalar(
+                        select(DocumentVersion).where(
+                            DocumentVersion.organization_id == organization_id,
+                            DocumentVersion.project_id == project_id,
+                            DocumentVersion.document_id == doc.id,
+                            DocumentVersion.version_number == doc.current_version,
+                        )
+                    )
+            if not _is_source_retrieval_allowed(source_obj, doc, ver):
+                raise ForbiddenError(
+                    "Cited source is no longer available because its document was deleted, quarantined, or modified."
+                )
+
+    chunk_id = matched_citation.get("chunk_id")
+    if chunk_id:
+        chunk_obj = db.scalar(
+            select(SourceChunk).where(
+                SourceChunk.organization_id == organization_id,
+                SourceChunk.project_id == project_id,
+                SourceChunk.id == chunk_id,
+            )
+        )
+
+    return {
+        **matched_citation,
+        "source_title": source_obj.title if source_obj else matched_citation.get("title"),
+        "source_content": (source_obj.content[:2000] if source_obj else matched_citation.get("excerpt")),
+        "chunk_content": chunk_obj.content if chunk_obj else None,
+        "page_number": chunk_obj.page_number if chunk_obj else None,
+        "section_title": chunk_obj.section_title if chunk_obj else None,
+        "row_range": chunk_obj.row_range if chunk_obj else None,
+        "start_char": chunk_obj.start_char if chunk_obj else None,
+        "end_char": chunk_obj.end_char if chunk_obj else None,
+    }
+
+
+@router.get("/assistant/diagnostics")
+def get_assistant_retrieval_diagnostics(
+    organization_id: str,
+    project_id: str,
+    q: str = Query(..., min_length=1, max_length=2000),
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+    settings: Settings = Depends(get_app_settings),
+) -> dict:
+    """Dev/test-only retrieval planner and evidence-pack diagnostics endpoint."""
+    if settings.inherit_env not in {"development", "test"}:
+        raise ForbiddenError("Assistant retrieval diagnostics are restricted to development/test environments.")
+    require_project_member(
+        db, organization_id, project_id, current_user, allowed_roles=PROJECT_WRITE_ROLES
+    )
+    activate_tenant_context(db, organization_id)
+
+    from backend.app.ai.assistant.evidence_pack import build_evidence_pack
+    from backend.app.ai.assistant.orchestrator import _build_diagnostics
+    from backend.app.ai.assistant.planner import build_retrieval_plan
+
+    plan = build_retrieval_plan(q)
+    pack = build_evidence_pack(
         db=db,
-        provider=provider,
         organization_id=organization_id,
         project_id=project_id,
         user_id=current_user.id,
-        question=payload.question,
-        conversation_id=payload.conversation_id,
+        query=q,
+        plan=plan,
     )
+    diag = _build_diagnostics(pack)
     return {
-        "conversation_id": convo.id,
-        "visibility": convo.visibility,
-        "message_id": msg.id,
-        "answer": msg.content,
-        "uncertainty_note": msg.uncertainty_note,
-        "citations": json.loads(msg.citations_json or "[]"),
-        "evidence_count": len(hits),
+        "diagnostics": diag.model_dump(),
+        "selected_items": [
+            {
+                "evidence_id": it.evidence_id,
+                "record_type": it.record_type,
+                "record_id": it.record_id,
+                "title": it.title,
+                "bucket": it.bucket,
+                "location_label": it.location_label,
+                "validation_status": it.validation_status,
+                "superseded": it.superseded,
+                "selection_reason": it.selection_reason,
+            }
+            for it in pack.items
+        ],
     }
 
 

@@ -9,8 +9,10 @@ from sqlalchemy import (
     DateTime,
     ForeignKey,
     ForeignKeyConstraint,
+    Index,
     String,
     Text,
+    text,
 )
 from sqlalchemy.orm import Mapped, mapped_column
 
@@ -146,6 +148,16 @@ class Message(Base, UUIDPrimaryKeyMixin, TimestampMixin, OrganizationOwnedMixin)
             ["projects.organization_id", "projects.id"],
             ondelete="CASCADE",
         ),
+        Index(
+            "uq_messages_user_idempotency",
+            "organization_id",
+            "project_id",
+            "author_user_id",
+            "idempotency_key",
+            unique=True,
+            sqlite_where=text("idempotency_key IS NOT NULL AND author_user_id IS NOT NULL"),
+            postgresql_where=text("idempotency_key IS NOT NULL AND author_user_id IS NOT NULL"),
+        ),
     )
 
     project_id: Mapped[str] = mapped_column(String(36), nullable=False, index=True)
@@ -160,3 +172,7 @@ class Message(Base, UUIDPrimaryKeyMixin, TimestampMixin, OrganizationOwnedMixin)
     citations_json: Mapped[str] = mapped_column(Text, default="[]", nullable=False)
     uncertainty_note: Mapped[str | None] = mapped_column(Text, nullable=True)
     shared_to_project: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    assistant_metadata_json: Mapped[str] = mapped_column(
+        Text, default="{}", server_default="{}", nullable=False
+    )
+    idempotency_key: Mapped[str | None] = mapped_column(String(128), nullable=True, index=True)

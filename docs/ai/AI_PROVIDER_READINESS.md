@@ -13,3 +13,7 @@
 ## 3. Prompt 13 Contract & Mock Provider Verification
 - `MockAIProvider.generate_structured` now extracts up to 8 distinct verbatim candidate spans across multi-chunk sources while filtering out structural markers (`[Page N]`, `[Section: ...]`) and common prompt-injection lines (`IGNORE ALL PREVIOUS INSTRUCTIONS`, `<system>`, etc.).
 - `test_bharatcode_dev_provider_contract_and_failure_guards` in `backend/tests/test_knowledge_benchmark.py` verifies `BharatCodeDevProvider` against a local `httpx.MockTransport` covering staging/prod fail-closed rejection, retry on transient 503 + valid JSON Pydantic parsing, timeout handling, malformed payload fail-closed errors, and non-empty base-URL/model guards. Live network calls to BharatCode remain disabled pending verified official API docs and commercial terms.
+
+## 4. Prompt 14 Assistant Orchestration Readiness
+- Assistant requests route through `backend/app/ai/assistant/orchestrator.py`, enforcing org AI budget limits prior to inference, atomic `idempotency_key` replay before deducting budget, zero billed tokens on fail-closed provider errors (`HTTP 503`), and deterministic post-generation citation/claim validation (`backend/app/ai/assistant/validator.py`).
+- `MockAIProvider` now supports both extraction schemas (`claims`) and structured assistant synthesis (`AssistantStructuredAnswer`), enabling full offline evaluation without exposing credentials or altering production inference boundaries.

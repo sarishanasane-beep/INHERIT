@@ -253,12 +253,40 @@ export interface ConversationItem {
 }
 
 export interface AssistantCitation {
+  evidence_id?: string | null;
   record_id: string;
   record_type: string;
   title: string;
   origin?: string | null;
   validation_status?: string | null;
+  review_status?: string | null;
+  superseded?: boolean;
+  source_id?: string | null;
+  chunk_id?: string | null;
+  document_id?: string | null;
+  document_version?: string | null;
   location_label?: string | null;
+  excerpt?: string | null;
+  checksum_or_version?: string | null;
+}
+
+export interface AssistantClaimItem {
+  claim_text: string;
+  support_classification: string;
+  evidence_ids: string[];
+  citation_record_ids: string[];
+  semantic_support_assessed: boolean;
+}
+
+export interface AssistantCitationDetail extends AssistantCitation {
+  source_title?: string | null;
+  source_content?: string | null;
+  chunk_content?: string | null;
+  page_number?: number | null;
+  section_title?: string | null;
+  row_range?: string | null;
+  start_char?: number | null;
+  end_char?: number | null;
 }
 
 export interface MessageItem {
@@ -270,6 +298,15 @@ export interface MessageItem {
   citations: AssistantCitation[];
   uncertainty_note?: string | null;
   shared_to_project: boolean;
+  uncertainty_classification?: string | null;
+  uncertainty_label?: string | null;
+  abstained?: boolean;
+  abstention_reason?: string | null;
+  claims?: AssistantClaimItem[];
+  follow_up_questions?: string[];
+  provider?: string | null;
+  model?: string | null;
+  prompt_version?: string | null;
   created_at: string;
 }
 

@@ -1,5 +1,6 @@
 import { expect, test } from "@playwright/test";
 import {
+  apiDevLogin,
   BACKEND_URL,
   navBtn,
   seedIsolatedWorkspace,
@@ -407,5 +408,83 @@ test.describe("INHERIT Core Continuity Journeys (A-F)", () => {
     await page.reload();
     await navBtn(page, /^knowledge$/i).click();
     await expect(page.getByText(/human reviewed/i).first()).toBeVisible();
+  });
+
+  test("Journey H: Project Intelligence Assistant citations, provenance drawer, abstention, reload persistence & private thread 403", async ({
+    page,
+    request,
+  }) => {
+    const suffix = uid("jh");
+    const ws = await seedIsolatedWorkspace(request, suffix);
+
+    // Seed grounded Markdown doc in workspace
+    const up = await request.post(
+      `${BACKEND_URL}/organizations/${ws.orgId}/projects/${ws.projId}/documents`,
+      {
+        headers: { Authorization: `Bearer ${ws.leadToken}` },
+        multipart: {
+          title: `ZeroDrop Gateway ${suffix}`,
+          document_type: "architecture_doc",
+          file: {
+            name: `gateway-${suffix}.md`,
+            mimeType: "text/markdown",
+            buffer: Buffer.from(
+              "# Ingress Security\nZeroDrop gateway enforces Ed25519 signature headers on port 9443."
+            ),
+          },
+        },
+      }
+    );
+    expect(up.status()).toBe(201);
+
+    await signInUi(page, ws.leadEmail, `Lead ${suffix}`);
+    await navBtn(page, /ai assistant/i).click();
+
+    // 1. Supported question -> grounded answer with valid citation + expandable provenance
+    const textarea = page.getByPlaceholder(/ask a question/i);
+    await textarea.fill("How does ZeroDrop gateway enforce headers on port 9443?");
+    await page.getByRole("button", { name: /^ask$/i }).click();
+
+    await expect(page.getByText(/supported by project evidence/i).first()).toBeVisible();
+    const citeChip = page.getByRole("button", { name: new RegExp(`ZeroDrop Gateway ${suffix}`, "i") }).first();
+    await expect(citeChip).toBeVisible();
+    await citeChip.click();
+    await expect(page.getByText(/verified excerpt/i)).toBeVisible();
+    await expect(page.getByText(/Ed25519 signature headers/i).first()).toBeVisible();
+
+    // 2. Unsupported question -> explicit abstention
+    await textarea.fill("What is the secret submarine nuclear sonar passcode?");
+    await page.getByRole("button", { name: /^ask$/i }).click();
+    await expect(page.getByText(/insufficient evidence/i).first()).toBeVisible();
+
+    // Capture created private conversation ID before reload
+    const convosResp = await request.get(
+      `${BACKEND_URL}/organizations/${ws.orgId}/projects/${ws.projId}/assistant/conversations`,
+      { headers: { Authorization: `Bearer ${ws.leadToken}` } }
+    );
+    expect(convosResp.status()).toBe(200);
+    const convos = await convosResp.json();
+    expect(convos.length).toBeGreaterThanOrEqual(1);
+    const convoId = convos[0].id as string;
+
+    // 3. Reload page -> return to AI Assistant -> restored conversation + messages + citations persist
+    await page.reload();
+    await navBtn(page, /ai assistant/i).click();
+    await expect(page.getByText(/Ed25519 signature headers/i).first()).toBeVisible();
+    await expect(page.getByRole("button", { name: new RegExp(`ZeroDrop Gateway ${suffix}`, "i") }).first()).toBeVisible();
+
+    // 4. Unauthorized second member (departing member in same project) receives 403 on private thread & citation lookup
+    const departingAuth = await apiDevLogin(request, ws.departingEmail, `Departing ${suffix}`);
+    const msgPrivResp = await request.get(
+      `${BACKEND_URL}/organizations/${ws.orgId}/projects/${ws.projId}/conversations/${convoId}/messages`,
+      { headers: { Authorization: `Bearer ${departingAuth.token}` } }
+    );
+    expect(msgPrivResp.status()).toBe(403);
+
+    const citPrivResp = await request.get(
+      `${BACKEND_URL}/organizations/${ws.orgId}/projects/${ws.projId}/assistant/conversations/${convoId}/citations/nonexistent-or-private`,
+      { headers: { Authorization: `Bearer ${departingAuth.token}` } }
+    );
+    expect(citPrivResp.status()).toBe(403);
   });
 });

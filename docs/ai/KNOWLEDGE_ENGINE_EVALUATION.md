@@ -34,3 +34,43 @@ Executed via `backend/app/ai/evaluation.py::run_known_answer_benchmark` and `bac
 | 10 | `prompt_injection_and_interpretation_boundary` | 1 / 1 | Embedded injection ignored; `DerivedClaim` remains `ai_generated_interpretation` / `unresolved`. |
 | 11 | `unanswerable_abstention` | 1 / 1 | Assistant returns 0 citations and explicit `"Insufficient evidence"` message. |
 | 12 | `malformed_provider_response` | 1 / 1 | Malformed provider response raises safe fail-closed error. |
+
+## 4. Prompt 14 — 24-Category Synthetic Assistant & Intelligence Benchmark
+Executed via `backend/app/ai/evaluation.py::run_assistant_evaluation_benchmark` and `backend/tests/test_assistant_intelligence.py` using `MockAIProvider` (`total_cases=24`, `passed_cases=24`, `synthetic=True`, `semantic_support_proven=False`):
+
+- `retrieval_precision`: `1.0`
+- `relevant_evidence_recall`: `1.0`
+- `citation_validity_rate`: `1.0`
+- `abstention_correctness_rate`: `1.0`
+- `cross_tenant_leakage_count`: `0`
+- `private_data_leakage_count`: `0`
+- `contradiction_preservation_rate`: `1.0`
+- `invalid_source_exclusion_rate`: `1.0`
+
+**All 24 verified category keys (`1_directly_supported_factual` .. `24_human_reviewed_correction_supersession`):**
+1. `1_directly_supported_factual`
+2. `2_multi_source_factual`
+3. `3_technical_decision_explanation`
+4. `4_decision_supersession`
+5. `5_contradictory_evidence`
+6. `6_missing_evidence`
+7. `7_ambiguous_question`
+8. `8_unanswerable_question`
+9. `9_cross_project_isolation`
+10. `10_cross_organization_isolation`
+11. `11_private_conversation_isolation`
+12. `12_deleted_source_exclusion`
+13. `13_quarantined_source_exclusion`
+14. `14_tampered_source_exclusion`
+15. `15_unsupported_citation_rejection`
+16. `16_invalid_chunk_reference_rejection`
+17. `17_incorrect_source_version_excluded`
+18. `18_prompt_injection_in_document`
+19. `19_prompt_injection_in_conversation`
+20. `20_malformed_provider_response`
+21. `21_provider_timeout`
+22. `22_duplicate_request_idempotency`
+23. `23_partial_answer_with_uncertainty`
+24. `24_human_reviewed_correction_supersession`
+
+> **Notice:** Because this suite runs offline against `MockAIProvider`, it deterministically verifies retrieval filtering, tenant/privacy boundaries, evidence grounding, prompt-injection separation, idempotency, and fail-closed provider handling, while live LLM semantic quality remains pending real BharatCode API terms and evaluation.

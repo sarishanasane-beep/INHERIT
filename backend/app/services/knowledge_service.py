@@ -804,142 +804,19 @@ async def ask_project_assistant(
     user_id: str,
     question: str,
     conversation_id: str | None = None,
+    idempotency_key: str | None = None,
 ) -> tuple[Conversation, Message, list[RetrievalHit]]:
-    """Answer a project question using permission-filtered retrieval and private history."""
-    _check_org_ai_budget(db, organization_id)
+    """Answer a project question via the AssistantOrchestrator pipeline."""
+    from backend.app.ai.assistant.orchestrator import orchestrate_project_assistant
 
-    if conversation_id is not None:
-        convo = get_scoped_or_404(
-            db, Conversation, conversation_id, organization_id, project_id, "Conversation not found."
-        )
-        if convo.visibility == "private_ai" and convo.owner_user_id != user_id:
-            raise NotFoundError("Conversation not found.")
-    else:
-        convo = Conversation(
-            organization_id=organization_id,
-            project_id=project_id,
-            title=question[:80],
-            visibility="private_ai",
-            owner_user_id=user_id,
-        )
-        db.add(convo)
-        db.flush()
-
-    user_msg = Message(
-        organization_id=organization_id,
-        project_id=project_id,
-        conversation_id=convo.id,
-        author_user_id=user_id,
-        role="user",
-        content=question,
-    )
-    db.add(user_msg)
-
-    hits = search_project_knowledge(
+    turn = await orchestrate_project_assistant(
         db=db,
+        provider=provider,
         organization_id=organization_id,
         project_id=project_id,
-        query=question,
-        current_user_id=user_id,
-        limit=10,
-        include_private_user_ai=False,
+        user_id=user_id,
+        question=question,
+        conversation_id=conversation_id,
+        idempotency_key=idempotency_key,
     )
-
-    if not hits:
-        answer_text = (
-            "Insufficient evidence: No permitted project sources matched this question. "
-            "Try recording a source document, technical decision, or open question first."
-        )
-        uncertainty = "Abstained because no permitted evidence matched the query."
-        _record_ai_usage(
-            db,
-            organization_id,
-            project_id,
-            user_id,
-            "deterministic_abstention",
-            "none",
-            ASSISTANT_PROMPT_VERSION,
-            "assistant_query",
-            0,
-            0,
-            0.0,
-        )
-    else:
-        context_blocks = [
-            f"[{h.record_id}] ({h.record_type}, origin={h.origin}, validation={h.validation_status}"
-            + (f", location={h.location_label}" if h.location_label else "")
-            + f"): {h.title} — {h.snippet}"
-            for h in hits
-        ]
-        sys_prompt, usr_prompt = build_assistant_prompt(question, context_blocks)
-        req = AIRequest(
-            system_prompt=sys_prompt,
-            user_prompt=usr_prompt,
-            prompt_version=ASSISTANT_PROMPT_VERSION,
-            operation_type="assistant_query",
-        )
-        try:
-            resp = await provider.generate(req)
-        except AIProviderError as exc:
-            _record_ai_usage(
-                db,
-                organization_id,
-                project_id,
-                user_id,
-                getattr(provider, "provider_name", "unknown"),
-                getattr(provider, "model_name", "unknown"),
-                ASSISTANT_PROMPT_VERSION,
-                "assistant_query",
-                0,
-                0,
-                0.0,
-                status="failed",
-                error_category=type(exc).__name__,
-            )
-            raise AppError("ai_unavailable", str(exc), status_code=503) from exc
-
-        answer_text = resp.content
-        uncertainty = (
-            "Answer synthesized from permitted project records; verify cited sources "
-            "before treating interpretations as confirmed facts."
-        )
-        _record_ai_usage(
-            db,
-            organization_id,
-            project_id,
-            user_id,
-            resp.provider,
-            resp.model,
-            resp.prompt_version,
-            "assistant_query",
-            resp.input_tokens or 0,
-            resp.output_tokens or 0,
-            resp.latency_ms or 0.0,
-        )
-
-    citations = [
-        {
-            "record_type": h.record_type,
-            "record_id": h.record_id,
-            "title": h.title,
-            "origin": h.origin,
-            "validation_status": h.validation_status,
-            "source_id": h.source_id,
-            "chunk_id": h.chunk_id,
-            "location_label": h.location_label,
-        }
-        for h in hits
-    ]
-    assistant_msg = Message(
-        organization_id=organization_id,
-        project_id=project_id,
-        conversation_id=convo.id,
-        author_user_id=None,
-        role="assistant",
-        content=answer_text,
-        citations_json=json.dumps(citations),
-        uncertainty_note=uncertainty,
-    )
-    db.add(assistant_msg)
-    db.flush()
-    return convo, assistant_msg, hits
+    return turn.conversation, turn.assistant_message, turn.hits

@@ -188,6 +188,15 @@ class MessageOut(BaseModel):
     citations: list[dict] = Field(default_factory=list)
     uncertainty_note: str | None = None
     shared_to_project: bool = False
+    uncertainty_classification: str | None = None
+    uncertainty_label: str | None = None
+    abstained: bool = False
+    abstention_reason: str | None = None
+    claims: list[dict] = Field(default_factory=list)
+    follow_up_questions: list[str] = Field(default_factory=list)
+    provider: str | None = None
+    model: str | None = None
+    prompt_version: str | None = None
     created_at: datetime
 
 
@@ -389,6 +398,7 @@ class AssistantAskRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
     question: str = Field(..., min_length=1, max_length=4000)
     conversation_id: str | None = None
+    idempotency_key: str | None = Field(default=None, max_length=128)
 
 
 class CodeComponentCreate(BaseModel):

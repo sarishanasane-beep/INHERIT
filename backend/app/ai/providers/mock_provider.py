@@ -14,7 +14,15 @@ SchemaT = TypeVar("SchemaT", bound=BaseModel)
 
 _SOURCE_ID_RE = re.compile(r"Source ID:\s*([^\s\n]+)")
 _SOURCE_DATA_RE = re.compile(r"<source_data>\s*(.*?)\s*</source_data>", re.DOTALL)
-_CONTEXT_BLOCK_RE = re.compile(r"<permitted_context>\s*(.*?)\s*</permitted_context>", re.DOTALL)
+_CONTEXT_BLOCK_RE = re.compile(
+    r"<(?:permitted_evidence|permitted_context)>\s*(.*?)\s*</(?:permitted_evidence|permitted_context)>",
+    re.DOTALL,
+)
+_QUESTION_BLOCK_RE = re.compile(r"<user_question>\s*(.*?)\s*</user_question>", re.DOTALL)
+_EVIDENCE_ITEM_RE = re.compile(
+    r"\[(ev_\d+)\s*\|\s*([^\]]+)\]\s*\nTitle:\s*([^\n]+)\s*\nExcerpt:\s*(.*?)(?=\n\n\[ev_\d+\s*\||\Z)",
+    re.DOTALL,
+)
 _CITATION_ID_RE = re.compile(r"\[([A-Za-z0-9_-]+)\]")
 _STRUCTURAL_HEADER_RE = re.compile(r"^\[(?:Page\s+\d+|Section:\s*.+)\]$")
 _CSV_ROW_RE = re.compile(r"^Row\s+\d+:\s+")
@@ -117,6 +125,123 @@ class MockAIProvider(AIProvider):
         request: AIRequest,
         schema: type[SchemaT],
     ) -> SchemaT:
+        fields = schema.model_fields
+        if "cited_evidence_ids" in fields:
+            evidence_match = _CONTEXT_BLOCK_RE.search(request.user_prompt)
+            evidence_text = evidence_match.group(1).strip() if evidence_match else ""
+            if not evidence_text or evidence_text == "<empty />":
+                return schema.model_validate(
+                    {
+                        "answer": (
+                            "Insufficient evidence: No permitted project sources matched this question."
+                        ),
+                        "claims": [],
+                        "cited_evidence_ids": [],
+                        "uncertainty_classification": "insufficient_evidence",
+                        "abstained": True,
+                        "abstention_reason": "No permitted evidence items provided.",
+                        "follow_up_questions": [],
+                    }
+                )
+
+            matches = list(_EVIDENCE_ITEM_RE.finditer(evidence_text))
+            claims: list[dict[str, object]] = []
+            cited_ids: list[str] = []
+            summary_lines: list[str] = []
+            has_conflict = False
+            has_partial = False
+            has_interp = True
+
+            for match in matches[:5]:
+                ev_id = match.group(1)
+                meta = match.group(2)
+                title = match.group(3).strip()
+                excerpt = match.group(4).strip()
+                clean_excerpt_lines = [
+                    ln.strip()
+                    for ln in excerpt.splitlines()
+                    if ln.strip() and not _INJECTION_ONLY_RE.match(ln.strip())
+                ]
+                snippet = " ".join(clean_excerpt_lines)[:240] or title
+                if "origin=ai_generated_interpretation" not in meta:
+                    has_interp = False
+
+                if "bucket=conflict" in meta or "validation=contradicted" in meta:
+                    support = "conflicting_evidence"
+                    has_conflict = True
+                    prefix = "Conflicting record"
+                elif "bucket=historical" in meta or "superseded=true" in meta:
+                    support = "partially_supported"
+                    has_partial = True
+                    prefix = "Superseded history"
+                elif "bucket=unresolved" in meta or "validation=unresolved" in meta:
+                    support = "partially_supported"
+                    has_partial = True
+                    prefix = "Unresolved record"
+                elif "origin=ai_generated_interpretation" in meta:
+                    support = "ai_generated_interpretation"
+                    prefix = "AI interpretation"
+                else:
+                    support = "directly_supported"
+                    prefix = "Observed record"
+
+                cited_ids.append(ev_id)
+                statement = f"[{ev_id}] {prefix} — {title}: {snippet}"
+                summary_lines.append(statement)
+                claims.append(
+                    {
+                        "claim_text": statement[:1800],
+                        "support_classification": support,
+                        "evidence_ids": [ev_id],
+                        "citation_record_ids": [],
+                        "semantic_support_assessed": False,
+                    }
+                )
+
+            if not cited_ids:
+                return schema.model_validate(
+                    {
+                        "answer": (
+                            "Insufficient evidence: No structured permitted evidence blocks matched."
+                        ),
+                        "claims": [],
+                        "cited_evidence_ids": [],
+                        "uncertainty_classification": "insufficient_evidence",
+                        "abstained": True,
+                        "abstention_reason": "No parseable evidence items in context.",
+                        "follow_up_questions": [],
+                    }
+                )
+
+            if has_conflict:
+                uncertainty = "conflicting_evidence"
+                header = "Conflicting records found in permitted project evidence:"
+            elif has_interp and len(cited_ids) > 0:
+                uncertainty = "ai_generated_interpretation"
+                header = "Based on recorded AI interpretations requiring human confirmation:"
+            elif has_partial:
+                uncertainty = "partially_supported"
+                header = "Partially supported answer from permitted project records (includes unresolved or superseded context):"
+            else:
+                uncertainty = "directly_supported"
+                header = "Grounded summary from permitted project evidence:"
+
+            follow_ups = ["Would you like to inspect the underlying chunk or decision history?"]
+            if has_conflict:
+                follow_ups.insert(0, "Which conflicting source should be superseded by team review?")
+
+            return schema.model_validate(
+                {
+                    "answer": f"{header}\n" + "\n".join(summary_lines),
+                    "claims": claims,
+                    "cited_evidence_ids": cited_ids,
+                    "uncertainty_classification": uncertainty,
+                    "abstained": False,
+                    "abstention_reason": None,
+                    "follow_up_questions": follow_ups[:2],
+                }
+            )
+
         source_id_match = _SOURCE_ID_RE.search(request.user_prompt)
         data_match = _SOURCE_DATA_RE.search(request.user_prompt)
         source_id = source_id_match.group(1) if source_id_match else "unknown_source"
@@ -127,7 +252,6 @@ class MockAIProvider(AIProvider):
             spans = [raw_text[:240]]
 
         payload: dict[str, object] = {}
-        fields = schema.model_fields
         if "claims" in fields:
             payload["claims"] = [
                 {

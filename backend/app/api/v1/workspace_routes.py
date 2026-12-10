@@ -572,20 +572,34 @@ def list_messages(
         )
         .order_by(Message.created_at.asc())
     ).all()
-    return [
-        MessageOut(
-            id=m.id,
-            conversation_id=m.conversation_id,
-            author_user_id=m.author_user_id,
-            role=m.role,
-            content=m.content,
-            citations=json.loads(m.citations_json or "[]"),
-            uncertainty_note=m.uncertainty_note,
-            shared_to_project=m.shared_to_project,
-            created_at=m.created_at,
+    from backend.app.ai.assistant.orchestrator import parse_message_assistant_metadata
+
+    result_msgs: list[MessageOut] = []
+    for m in msgs:
+        meta = parse_message_assistant_metadata(m)
+        result_msgs.append(
+            MessageOut(
+                id=m.id,
+                conversation_id=m.conversation_id,
+                author_user_id=m.author_user_id,
+                role=m.role,
+                content=m.content,
+                citations=json.loads(m.citations_json or "[]"),
+                uncertainty_note=m.uncertainty_note,
+                shared_to_project=m.shared_to_project,
+                uncertainty_classification=meta.get("uncertainty_classification"),
+                uncertainty_label=meta.get("uncertainty_label"),
+                abstained=bool(meta.get("abstained", False)),
+                abstention_reason=meta.get("abstention_reason"),
+                claims=list(meta.get("claims", [])),
+                follow_up_questions=list(meta.get("follow_up_questions", [])),
+                provider=meta.get("provider"),
+                model=meta.get("model"),
+                prompt_version=meta.get("prompt_version"),
+                created_at=m.created_at,
+            )
         )
-        for m in msgs
-    ]
+    return result_msgs
 
 
 @router.post("/conversations/{conversation_id}/messages", response_model=MessageOut, status_code=201)
