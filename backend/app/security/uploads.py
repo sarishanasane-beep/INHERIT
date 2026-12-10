@@ -2,13 +2,16 @@
 
 from __future__ import annotations
 
+import csv
 import hashlib
+import io
 import json
 import socket
 import struct
 import threading
 import time
 import uuid
+import zipfile
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal, Protocol
@@ -24,6 +27,7 @@ ALLOWED_EXTENSIONS = {
     ".yaml",
     ".yml",
     ".pdf",
+    ".docx",
     ".py",
     ".ts",
     ".tsx",
@@ -33,10 +37,15 @@ ALLOWED_MIME_PREFIXES = (
     "text/",
     "application/json",
     "application/pdf",
+    "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
     "application/csv",
     "application/x-yaml",
     "application/yaml",
 )
+
+MAX_DOCX_ZIP_ENTRIES = 512
+MAX_DOCX_UNCOMPRESSED_BYTES = 30 * 1024 * 1024
+MAX_DOCX_COMPRESSION_RATIO = 50.0
 
 TEXT_EXTRACTABLE_EXTENSIONS = {".txt", ".md", ".json", ".csv", ".yaml", ".yml", ".py", ".ts", ".tsx"}
 VALID_SCAN_STATUSES = {"pending_scan", "scanning", "clean", "infected", "scan_failed"}
@@ -322,19 +331,68 @@ def validate_upload(
         )
 
     mime = (content_type or "application/octet-stream").split(";")[0].strip().lower()
-    if mime != "application/octet-stream" and not any(
-        mime.startswith(prefix) for prefix in ALLOWED_MIME_PREFIXES
-    ):
+    mime_allowed = (
+        mime == "application/octet-stream"
+        or any(mime.startswith(prefix) for prefix in ALLOWED_MIME_PREFIXES)
+        or (ext == ".docx" and mime == "application/zip")
+    )
+    if not mime_allowed:
         raise ValidationDomainError(f"Unsupported MIME type '{mime}'.")
 
     # Signature / structural verification beyond filename extension and MIME header
-    if ext == ".pdf" and not data.lstrip().startswith(b"%PDF-"):
-        raise ValidationDomainError("File does not carry a valid PDF signature.")
-    if ext == ".json":
+    if ext == ".pdf":
+        if not data.lstrip().startswith(b"%PDF-"):
+            raise ValidationDomainError("File does not carry a valid PDF signature.")
+    elif ext == ".docx":
+        if not data.startswith((b"PK\x03\x04", b"PK\x05\x06")):
+            raise ValidationDomainError("File does not carry a valid DOCX/ZIP signature.")
         try:
-            json.loads(data.decode("utf-8"))
-        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-            raise ValidationDomainError("Uploaded .json file is not valid UTF-8 JSON.") from exc
+            with zipfile.ZipFile(io.BytesIO(data), "r") as zf:
+                infos = zf.infolist()
+                if len(infos) > MAX_DOCX_ZIP_ENTRIES:
+                    raise ValidationDomainError("DOCX archive exceeds safe entry limit.")
+                names = {info.filename for info in infos}
+                if "word/document.xml" not in names:
+                    raise ValidationDomainError("Uploaded .docx archive is missing word/document.xml.")
+                total_uncompressed = 0
+                actual_uncompressed = 0
+                for info in infos:
+                    if info.filename.startswith(("/", "\\")) or ".." in Path(info.filename).parts:
+                        raise ValidationDomainError("DOCX archive contains unsafe entry paths.")
+                    if info.file_size > 0 and info.compress_size <= 0:
+                        raise ValidationDomainError("DOCX archive entry has invalid compressed size metadata.")
+                    total_uncompressed += info.file_size
+                    if total_uncompressed > MAX_DOCX_UNCOMPRESSED_BYTES:
+                        raise ValidationDomainError("DOCX archive exceeds safe uncompressed size bound.")
+                    if info.compress_size > 0 and (info.file_size / info.compress_size) > MAX_DOCX_COMPRESSION_RATIO:
+                        raise ValidationDomainError("DOCX archive compression ratio exceeds safe bound.")
+                    remaining_budget = MAX_DOCX_UNCOMPRESSED_BYTES - actual_uncompressed
+                    with zf.open(info, "r") as stream:
+                        entry_data = stream.read(remaining_budget + 1)
+                    if len(entry_data) > remaining_budget:
+                        raise ValidationDomainError("DOCX archive decompressed payload exceeds safe size bound.")
+                    actual_uncompressed += len(entry_data)
+        except zipfile.BadZipFile as exc:
+            raise ValidationDomainError("Uploaded .docx file is corrupted or not a valid ZIP archive.") from exc
+    elif ext in TEXT_EXTRACTABLE_EXTENSIONS:
+        if b"\x00" in data:
+            raise ValidationDomainError("Text upload contains unexpected null bytes.")
+        if data.startswith((b"MZ", b"\x7fELF", b"%PDF-", b"PK\x03\x04")):
+            raise ValidationDomainError("Binary file header does not match declared text document extension.")
+        try:
+            decoded_text = data.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise ValidationDomainError(f"Uploaded {ext} file must be valid UTF-8 text.") from exc
+        if ext == ".json":
+            try:
+                json.loads(decoded_text)
+            except json.JSONDecodeError as exc:
+                raise ValidationDomainError("Uploaded .json file is not valid UTF-8 JSON.") from exc
+        elif ext == ".csv":
+            try:
+                list(csv.reader(io.StringIO(decoded_text)))
+            except csv.Error as exc:
+                raise ValidationDomainError("Uploaded .csv file is malformed CSV.") from exc
 
     if run_scanner:
         active_scanner = scanner or DevNoOpMalwareScanner()

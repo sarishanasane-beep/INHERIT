@@ -7,6 +7,7 @@ from datetime import datetime
 from sqlalchemy import (
     Boolean,
     DateTime,
+    Float,
     ForeignKey,
     ForeignKeyConstraint,
     Integer,
@@ -49,6 +50,16 @@ class Document(Base, UUIDPrimaryKeyMixin, TimestampMixin, OrganizationOwnedMixin
     checksum: Mapped[str] = mapped_column(String(128), nullable=False)
     storage_key: Mapped[str] = mapped_column(String(255), nullable=False)
     processing_status: Mapped[str] = mapped_column(String(32), default="processed", nullable=False)
+    parse_status: Mapped[str] = mapped_column(
+        String(32), default="pending", server_default="pending", nullable=False
+    )
+    extraction_status: Mapped[str] = mapped_column(
+        String(32), default="pending", server_default="pending", nullable=False
+    )
+    parser_name: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    parser_version: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    chunk_count: Mapped[int] = mapped_column(Integer, default=0, server_default="0", nullable=False)
+    ingestion_error: Mapped[str | None] = mapped_column(String(500), nullable=True)
     scan_status: Mapped[str] = mapped_column(
         String(32), default="clean", server_default="clean", nullable=False
     )
@@ -80,6 +91,19 @@ class DocumentVersion(Base, UUIDPrimaryKeyMixin, TimestampMixin, OrganizationOwn
     checksum: Mapped[str] = mapped_column(String(128), nullable=False)
     file_size: Mapped[int] = mapped_column(Integer, nullable=False)
     extracted_text: Mapped[str] = mapped_column(Text, default="", nullable=False)
+    parser_name: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    parser_version: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    chunker_version: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    parse_status: Mapped[str] = mapped_column(
+        String(32), default="pending", server_default="pending", nullable=False
+    )
+    extraction_status: Mapped[str] = mapped_column(
+        String(32), default="pending", server_default="pending", nullable=False
+    )
+    page_count: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    chunk_count: Mapped[int] = mapped_column(Integer, default=0, server_default="0", nullable=False)
+    ingestion_error: Mapped[str | None] = mapped_column(String(500), nullable=True)
+    parsed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     uploaded_by_user_id: Mapped[str] = mapped_column(
         String(36), ForeignKey("users.id", ondelete="RESTRICT"), nullable=False
     )
@@ -113,6 +137,48 @@ class SourceRecordModel(Base, UUIDPrimaryKeyMixin, TimestampMixin, OrganizationO
     external_ref: Mapped[str | None] = mapped_column(String(255), nullable=True)
     access_scope: Mapped[str] = mapped_column(String(40), default="project", nullable=False)
     processing_status: Mapped[str] = mapped_column(String(32), default="ready", nullable=False)
+    parser_name: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    parser_version: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    chunker_version: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    content_checksum: Mapped[str | None] = mapped_column(String(128), nullable=True)
+
+
+class SourceChunk(Base, UUIDPrimaryKeyMixin, TimestampMixin, OrganizationOwnedMixin):
+    """Deterministic bounded chunk retaining full source, page, section, and offset provenance."""
+
+    __tablename__ = "source_chunks"
+    __table_args__ = (
+        ForeignKeyConstraint(
+            ["organization_id", "project_id"],
+            ["projects.organization_id", "projects.id"],
+            ondelete="CASCADE",
+        ),
+        UniqueConstraint(
+            "source_id", "chunker_version", "chunk_index", name="uq_source_chunk_version_index"
+        ),
+    )
+
+    project_id: Mapped[str] = mapped_column(String(36), nullable=False, index=True)
+    document_id: Mapped[str | None] = mapped_column(
+        String(36), ForeignKey("documents.id", ondelete="CASCADE"), nullable=True, index=True
+    )
+    document_version_id: Mapped[str | None] = mapped_column(
+        String(36), ForeignKey("document_versions.id", ondelete="CASCADE"), nullable=True, index=True
+    )
+    source_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("source_records.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    chunk_index: Mapped[int] = mapped_column(Integer, nullable=False)
+    content: Mapped[str] = mapped_column(Text, nullable=False)
+    content_checksum: Mapped[str] = mapped_column(String(128), nullable=False)
+    page_number: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    section_title: Mapped[str | None] = mapped_column(String(300), nullable=True)
+    row_range: Mapped[str | None] = mapped_column(String(120), nullable=True)
+    start_char: Mapped[int] = mapped_column(Integer, nullable=False)
+    end_char: Mapped[int] = mapped_column(Integer, nullable=False)
+    token_estimate: Mapped[int] = mapped_column(Integer, default=1, nullable=False)
+    parser_version: Mapped[str] = mapped_column(String(32), nullable=False)
+    chunker_version: Mapped[str] = mapped_column(String(32), nullable=False)
 
 
 class KnowledgeFact(Base, UUIDPrimaryKeyMixin, TimestampMixin, OrganizationOwnedMixin):
@@ -144,6 +210,14 @@ class KnowledgeFact(Base, UUIDPrimaryKeyMixin, TimestampMixin, OrganizationOwned
     prompt_version: Mapped[str | None] = mapped_column(String(64), nullable=True)
     semantic_support_assessed: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
     superseded_by_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
+    chunk_id: Mapped[str | None] = mapped_column(
+        String(36), ForeignKey("source_chunks.id", ondelete="SET NULL"), nullable=True, index=True
+    )
+    location_label: Mapped[str | None] = mapped_column(String(160), nullable=True)
+    confidence: Mapped[float | None] = mapped_column(Float, nullable=True)
+    contradicts_fact_ids_json: Mapped[str] = mapped_column(
+        Text, default="[]", server_default="[]", nullable=False
+    )
 
 
 class CorrectionRequest(Base, UUIDPrimaryKeyMixin, TimestampMixin, OrganizationOwnedMixin):

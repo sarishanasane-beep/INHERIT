@@ -1,22 +1,24 @@
-"""Document upload, immutable versioning, and safe storage service."""
+"""Document upload, immutable versioning, bounded parsing, chunking, and safe storage service."""
 
 from __future__ import annotations
 
 import hashlib
 import logging
+from pathlib import Path
 
-from sqlalchemy import select
+from sqlalchemy import delete, select
 from sqlalchemy.orm import Session
 
-from backend.app.core.config import get_settings
+from backend.app.core.config import Settings, get_settings
 from backend.app.core.errors import AppError, ConflictError, ForbiddenError, ValidationDomainError
 from backend.app.core.metrics import metrics_registry
 from backend.app.db.base import utc_now
+from backend.app.ingestion.chunking import CHUNKER_VERSION, build_chunks_for_parsed_document
+from backend.app.ingestion.parsers import PARSER_VERSION, parse_document_bytes
 from backend.app.integrations.storage import ObjectStorage, S3ObjectStorage
-from backend.app.models.knowledge import Document, DocumentVersion, SourceRecordModel
+from backend.app.models.knowledge import Document, DocumentVersion, SourceChunk, SourceRecordModel
 from backend.app.repositories.tenant import get_scoped_or_404
 from backend.app.security.uploads import (
-    TEXT_EXTRACTABLE_EXTENSIONS,
     MalwareScanner,
     MalwareScannerUnavailableError,
     ScanResult,
@@ -55,6 +57,228 @@ def validate_scan_transition(
         )
 
 
+def _persist_parsed_chunks(
+    db: Session,
+    *,
+    organization_id: str,
+    project_id: str,
+    doc: Document,
+    version: DocumentVersion,
+    source: SourceRecordModel,
+    raw_bytes: bytes,
+    ext: str,
+    actor_user_id: str,
+    settings: Settings,
+    force: bool = False,
+) -> tuple[DocumentVersion, SourceRecordModel, list[SourceChunk]]:
+    """Run bounded parsing + deterministic chunking and persist idempotently."""
+    parsed = parse_document_bytes(
+        f"document{ext}",
+        raw_bytes,
+        max_pages=settings.max_parse_pages,
+        max_chars=settings.max_extracted_chars,
+        timeout_seconds=settings.parse_timeout_seconds,
+    )
+    now_dt = utc_now()
+    version.parser_name = parsed.parser_name
+    version.parser_version = parsed.parser_version
+    version.chunker_version = CHUNKER_VERSION
+    version.parse_status = parsed.parse_status
+    version.page_count = parsed.page_count
+    version.parsed_at = now_dt
+
+    doc.parser_name = parsed.parser_name
+    doc.parser_version = parsed.parser_version
+    doc.parse_status = parsed.parse_status
+
+    source.parser_name = parsed.parser_name
+    source.parser_version = parsed.parser_version
+    source.chunker_version = CHUNKER_VERSION
+    source.content_checksum = parsed.content_checksum or version.checksum
+
+    if parsed.parse_status == "failed":
+        db.execute(
+            delete(SourceChunk).where(
+                SourceChunk.organization_id == organization_id,
+                SourceChunk.project_id == project_id,
+                SourceChunk.source_id == source.id,
+            )
+        )
+        version.extracted_text = ""
+        version.chunk_count = 0
+        version.extraction_status = "failed"
+        version.ingestion_error = (parsed.error_message or "Document parsing failed.")[:500]
+        doc.chunk_count = 0
+        doc.extraction_status = "failed"
+        doc.processing_status = "parse_failed"
+        doc.ingestion_error = version.ingestion_error
+        source.content = ""
+        source.processing_status = "parse_failed"
+        db.flush()
+        record_audit_log(
+            db,
+            organization_id,
+            actor_user_id,
+            "document.parse_failed",
+            "document",
+            doc.id,
+            project_id=project_id,
+            metadata={
+                "version": version.version_number,
+                "parser": parsed.parser_name,
+                "error": version.ingestion_error,
+            },
+        )
+        return version, source, []
+
+    if parsed.parse_status == "no_meaningful_text":
+        db.execute(
+            delete(SourceChunk).where(
+                SourceChunk.organization_id == organization_id,
+                SourceChunk.project_id == project_id,
+                SourceChunk.source_id == source.id,
+            )
+        )
+        version.extracted_text = ""
+        version.chunk_count = 0
+        version.extraction_status = "skipped"
+        version.ingestion_error = "No meaningful readable text was extracted from this document."
+        doc.chunk_count = 0
+        doc.extraction_status = "skipped"
+        doc.processing_status = "no_meaningful_text"
+        doc.ingestion_error = version.ingestion_error
+        source.content = ""
+        source.processing_status = "no_meaningful_text"
+        db.flush()
+        record_audit_log(
+            db,
+            organization_id,
+            actor_user_id,
+            "document.no_meaningful_text",
+            "document",
+            doc.id,
+            project_id=project_id,
+            metadata={"version": version.version_number, "parser": parsed.parser_name},
+        )
+        return version, source, []
+
+    version.extracted_text = parsed.normalized_text
+    version.ingestion_error = None
+    doc.ingestion_error = None
+    doc.processing_status = "processed"
+    source.content = parsed.normalized_text
+    source.processing_status = "ready"
+
+    chunk_specs = build_chunks_for_parsed_document(parsed)
+    existing_chunks = list(
+        db.scalars(
+            select(SourceChunk)
+            .where(
+                SourceChunk.organization_id == organization_id,
+                SourceChunk.project_id == project_id,
+                SourceChunk.source_id == source.id,
+                SourceChunk.chunker_version == CHUNKER_VERSION,
+            )
+            .order_by(SourceChunk.chunk_index.asc())
+        ).all()
+    )
+
+    if existing_chunks and not force and len(existing_chunks) == len(chunk_specs):
+        matches_existing = all(
+            ex.chunk_index == spec.chunk_index and ex.content_checksum == spec.content_checksum
+            for ex, spec in zip(existing_chunks, chunk_specs)
+        )
+        if matches_existing:
+            version.chunk_count = len(existing_chunks)
+            doc.chunk_count = len(existing_chunks)
+            db.flush()
+            return version, source, existing_chunks
+
+    for old_chunk in existing_chunks:
+        db.delete(old_chunk)
+    if existing_chunks:
+        db.flush()
+
+    created_chunks: list[SourceChunk] = []
+    for spec in chunk_specs:
+        chunk_row = SourceChunk(
+            organization_id=organization_id,
+            project_id=project_id,
+            document_id=doc.id,
+            document_version_id=version.id,
+            source_id=source.id,
+            chunk_index=spec.chunk_index,
+            content=spec.content,
+            content_checksum=spec.content_checksum,
+            page_number=spec.page_number,
+            section_title=spec.section_title,
+            row_range=spec.row_range,
+            start_char=spec.start_char,
+            end_char=spec.end_char,
+            token_estimate=spec.token_estimate,
+            parser_version=parsed.parser_version,
+            chunker_version=CHUNKER_VERSION,
+        )
+        db.add(chunk_row)
+        created_chunks.append(chunk_row)
+
+    version.chunk_count = len(created_chunks)
+    doc.chunk_count = len(created_chunks)
+    db.flush()
+
+    record_audit_log(
+        db,
+        organization_id,
+        actor_user_id,
+        "document.parsed",
+        "document",
+        doc.id,
+        project_id=project_id,
+        metadata={
+            "version": version.version_number,
+            "parser": parsed.parser_name,
+            "parser_version": parsed.parser_version,
+            "chunks": len(created_chunks),
+            "page_count": parsed.page_count,
+        },
+    )
+    return version, source, created_chunks
+
+
+def _get_or_create_source_for_version(
+    db: Session,
+    *,
+    organization_id: str,
+    project_id: str,
+    doc: Document,
+    version: DocumentVersion,
+) -> SourceRecordModel:
+    existing = db.scalar(
+        select(SourceRecordModel).where(
+            SourceRecordModel.organization_id == organization_id,
+            SourceRecordModel.project_id == project_id,
+            SourceRecordModel.external_ref == doc.id,
+            SourceRecordModel.version == str(version.version_number),
+        )
+    )
+    if existing is not None:
+        return existing
+    src = SourceRecordModel(
+        organization_id=organization_id,
+        project_id=project_id,
+        source_type="overview" if doc.document_type == "overview" else "architecture_doc",
+        title=f"{doc.title} (v{version.version_number})",
+        content="",
+        version=str(version.version_number),
+        origin="observed_in_record",
+        external_ref=doc.id,
+        processing_status="queued",
+    )
+    db.add(src)
+    db.flush()
+    return src
+
+
 def upload_project_document(
     db: Session,
     storage: ObjectStorage,
@@ -73,8 +297,10 @@ def upload_project_document(
     defer_scan_to_quarantine: bool = False,
     pre_scanned_result: ScanResult | None = None,
     pre_scanned_checksum: str | None = None,
+    allow_duplicate: bool = False,
+    run_async: bool = False,
 ) -> tuple[Document, DocumentVersion, SourceRecordModel | None]:
-    """Validate, scan for malware, store bytes safely, version the document, and register a SourceRecord."""
+    """Validate, scan for malware, store bytes safely, parse/chunk, and register a SourceRecord."""
     settings = get_settings()
     storage_key, ext, mime, checksum = validate_upload(
         filename=filename,
@@ -83,6 +309,28 @@ def upload_project_document(
         max_bytes=max_bytes if max_bytes is not None else settings.max_upload_bytes,
         run_scanner=False,
     )
+
+    if existing_document_id:
+        existing_doc = get_scoped_or_404(
+            db, Document, existing_document_id, organization_id, project_id, "Document not found."
+        )
+        if not allow_duplicate and existing_doc.checksum == checksum and existing_doc.scan_status == "clean":
+            raise ConflictError(
+                "Duplicate upload rejected: uploaded file matches the current version checksum."
+            )
+    elif not allow_duplicate:
+        duplicate_doc = db.scalar(
+            select(Document).where(
+                Document.organization_id == organization_id,
+                Document.project_id == project_id,
+                Document.checksum == checksum,
+                Document.scan_status == "clean",
+            )
+        )
+        if duplicate_doc is not None:
+            raise ConflictError(
+                f"Duplicate upload rejected: identical file content already exists as '{duplicate_doc.title}'."
+            )
 
     if defer_scan_to_quarantine:
         scan_result: ScanResult | None = None
@@ -170,14 +418,14 @@ def upload_project_document(
     storage.put_bytes(organization_id, storage_key, data)
     try:
         if defer_scan_to_quarantine:
-            extracted_text = ""
-            processing_status = "quarantined_pending_scan"
-        elif ext in TEXT_EXTRACTABLE_EXTENSIONS:
-            extracted_text = data.decode("utf-8", errors="replace")
-            processing_status = "processed"
+            initial_processing_status = "quarantined_pending_scan"
+            initial_parse_status = "quarantined"
+        elif run_async:
+            initial_processing_status = "queued_for_ingestion"
+            initial_parse_status = "pending"
         else:
-            extracted_text = ""
-            processing_status = "stored_pending_binary_extraction"
+            initial_processing_status = "processing"
+            initial_parse_status = "pending"
 
         if existing_document_id:
             doc = get_scoped_or_404(
@@ -189,7 +437,11 @@ def upload_project_document(
             doc.file_size = len(data)
             doc.checksum = checksum
             doc.storage_key = storage_key
-            doc.processing_status = processing_status
+            doc.processing_status = initial_processing_status
+            doc.parse_status = initial_parse_status
+            doc.extraction_status = "pending"
+            doc.chunk_count = 0
+            doc.ingestion_error = None
             doc.scan_status = scan_status
             doc.scan_engine = scan_engine
             doc.scan_signature = scan_signature
@@ -208,7 +460,10 @@ def upload_project_document(
                 file_size=len(data),
                 checksum=checksum,
                 storage_key=storage_key,
-                processing_status=processing_status,
+                processing_status=initial_processing_status,
+                parse_status=initial_parse_status,
+                extraction_status="pending",
+                chunk_count=0,
                 scan_status=scan_status,
                 scan_engine=scan_engine,
                 scan_signature=scan_signature,
@@ -227,7 +482,9 @@ def upload_project_document(
             storage_key=storage_key,
             checksum=checksum,
             file_size=len(data),
-            extracted_text=extracted_text,
+            extracted_text="",
+            parse_status=initial_parse_status,
+            extraction_status="pending",
             uploaded_by_user_id=user_id,
             scan_status=scan_status,
             scan_engine=scan_engine,
@@ -236,27 +493,26 @@ def upload_project_document(
             scan_checked_at=scan_checked_at,
         )
         db.add(version)
+        db.flush()
 
         source: SourceRecordModel | None = None
         if not defer_scan_to_quarantine:
-            source_content = (
-                extracted_text
-                if extracted_text.strip()
-                else f"Binary document '{doc.title}' ({mime}, {len(data)} bytes); text extraction pending."
+            source = _get_or_create_source_for_version(
+                db, organization_id=organization_id, project_id=project_id, doc=doc, version=version
             )
-            source = SourceRecordModel(
-                organization_id=organization_id,
-                project_id=project_id,
-                source_type="overview" if document_type == "overview" else "architecture_doc",
-                title=f"{doc.title} (v{next_version})",
-                content=source_content,
-                version=str(next_version),
-                origin="observed_in_record",
-                external_ref=doc.id,
-                processing_status=processing_status,
-            )
-            db.add(source)
-        db.flush()
+            if not run_async:
+                _persist_parsed_chunks(
+                    db,
+                    organization_id=organization_id,
+                    project_id=project_id,
+                    doc=doc,
+                    version=version,
+                    source=source,
+                    raw_bytes=data,
+                    ext=ext,
+                    actor_user_id=user_id,
+                    settings=settings,
+                )
 
         record_audit_log(
             db,
@@ -272,12 +528,102 @@ def upload_project_document(
                 "size": len(data),
                 "scan_status": scan_status,
                 "scan_engine": scan_engine or "pending",
+                "parse_status": doc.parse_status,
             },
         )
         return doc, version, source
     except Exception:
         storage.delete_bytes(organization_id, storage_key)
         raise
+
+
+def ingest_stored_document_version(
+    db: Session,
+    storage: ObjectStorage,
+    organization_id: str,
+    project_id: str,
+    document_id: str,
+    version_number: int,
+    *,
+    actor_user_id: str,
+    force_reprocess: bool = False,
+) -> tuple[Document, DocumentVersion, SourceRecordModel, list[SourceChunk]]:
+    """Run idempotent parsing and chunking for a stored, verified-clean document version."""
+    settings = get_settings()
+    doc = get_scoped_or_404(
+        db, Document, document_id, organization_id, project_id, "Document not found."
+    )
+    version = db.scalar(
+        select(DocumentVersion).where(
+            DocumentVersion.organization_id == organization_id,
+            DocumentVersion.project_id == project_id,
+            DocumentVersion.document_id == doc.id,
+            DocumentVersion.version_number == version_number,
+        )
+    )
+    if version is None:
+        raise ValidationDomainError("Document version not found.")
+    if (
+        version.scan_status != "clean"
+        or not version.scan_checksum
+        or version.scan_checksum != version.checksum
+    ):
+        raise ConflictError(
+            f"Cannot ingest document version v{version_number}: malware scan_status is '{version.scan_status}'."
+        )
+
+    raw_bytes = storage.get_bytes(organization_id, version.storage_key)
+    actual_checksum = hashlib.sha256(raw_bytes).hexdigest()
+    if actual_checksum != version.checksum:
+        version.parse_status = "failed"
+        version.ingestion_error = "Stored object digest does not match recorded checksum."
+        doc.parse_status = "failed"
+        doc.ingestion_error = version.ingestion_error
+        doc.processing_status = "parse_failed"
+        db.flush()
+        raise ConflictError("Stored object digest does not match recorded document version checksum.")
+
+    source = _get_or_create_source_for_version(
+        db, organization_id=organization_id, project_id=project_id, doc=doc, version=version
+    )
+
+    if (
+        not force_reprocess
+        and version.parse_status == "parsed"
+        and version.parser_version == PARSER_VERSION
+        and version.chunker_version == CHUNKER_VERSION
+        and source.processing_status == "ready"
+    ):
+        existing_chunks = list(
+            db.scalars(
+                select(SourceChunk)
+                .where(
+                    SourceChunk.organization_id == organization_id,
+                    SourceChunk.project_id == project_id,
+                    SourceChunk.source_id == source.id,
+                    SourceChunk.chunker_version == CHUNKER_VERSION,
+                )
+                .order_by(SourceChunk.chunk_index.asc())
+            ).all()
+        )
+        if existing_chunks:
+            return doc, version, source, existing_chunks
+
+    ext = Path(version.storage_key).suffix.lower() or ".txt"
+    _, source, chunks = _persist_parsed_chunks(
+        db,
+        organization_id=organization_id,
+        project_id=project_id,
+        doc=doc,
+        version=version,
+        source=source,
+        raw_bytes=raw_bytes,
+        ext=ext,
+        actor_user_id=actor_user_id,
+        settings=settings,
+        force=force_reprocess,
+    )
+    return doc, version, source, chunks
 
 
 def _assert_document_clean(
@@ -327,6 +673,7 @@ def run_document_version_scan(
     is_retry: bool = False,
 ) -> DocumentVersion:
     """Scan a quarantined DocumentVersion enforcing strict transitions and digest binding."""
+    settings = get_settings()
     doc = get_scoped_or_404(
         db, Document, document_id, organization_id, project_id, "Document not found."
     )
@@ -386,31 +733,27 @@ def run_document_version_scan(
 
     if result.status == "clean":
         metrics_registry.increment("malware_scans_clean_total")
-        if ext in TEXT_EXTRACTABLE_EXTENSIONS:
-            version.extracted_text = raw_bytes.decode("utf-8", errors="replace")
-            doc.processing_status = "processed"
-        else:
-            doc.processing_status = "stored_pending_binary_extraction"
-        source = SourceRecordModel(
+        source = _get_or_create_source_for_version(
+            db, organization_id=organization_id, project_id=project_id, doc=doc, version=version
+        )
+        _persist_parsed_chunks(
+            db,
             organization_id=organization_id,
             project_id=project_id,
-            source_type="overview" if doc.document_type == "overview" else "architecture_doc",
-            title=f"{doc.title} (v{version.version_number})",
-            content=(
-                version.extracted_text
-                if version.extracted_text.strip()
-                else f"Binary document '{doc.title}' ({doc.mime_type}, {version.file_size} bytes); text extraction pending."
-            ),
-            version=str(version.version_number),
-            origin="observed_in_record",
-            external_ref=doc.id,
-            processing_status=doc.processing_status,
+            doc=doc,
+            version=version,
+            source=source,
+            raw_bytes=raw_bytes,
+            ext=ext or ".txt",
+            actor_user_id=actor_user_id,
+            settings=settings,
         )
-        db.add(source)
         audit_action = "document.malware_scan_clean"
     elif result.status == "infected":
         metrics_registry.increment("malware_detections_total")
         doc.processing_status = "quarantined_infected"
+        doc.parse_status = "quarantined"
+        version.parse_status = "quarantined"
         audit_action = "document.malware_detected"
     else:
         metrics_registry.increment("malware_scan_failures_total")
@@ -505,6 +848,47 @@ def list_document_versions(
     )
 
 
+def list_document_chunks(
+    db: Session,
+    organization_id: str,
+    project_id: str,
+    document_id: str,
+    *,
+    version_number: int | None = None,
+    limit: int = 100,
+    offset: int = 0,
+) -> tuple[Document, DocumentVersion, list[SourceChunk]]:
+    """Return bounded chunks for the requested (or current) document version."""
+    doc = get_scoped_or_404(
+        db, Document, document_id, organization_id, project_id, "Document not found."
+    )
+    target_ver_num = version_number if version_number is not None else doc.current_version
+    version = db.scalar(
+        select(DocumentVersion).where(
+            DocumentVersion.organization_id == organization_id,
+            DocumentVersion.project_id == project_id,
+            DocumentVersion.document_id == doc.id,
+            DocumentVersion.version_number == target_ver_num,
+        )
+    )
+    if version is None:
+        raise ValidationDomainError("Document version not found.")
+    chunks = list(
+        db.scalars(
+            select(SourceChunk)
+            .where(
+                SourceChunk.organization_id == organization_id,
+                SourceChunk.project_id == project_id,
+                SourceChunk.document_version_id == version.id,
+            )
+            .order_by(SourceChunk.chunk_index.asc())
+            .limit(limit)
+            .offset(offset)
+        ).all()
+    )
+    return doc, version, chunks
+
+
 def delete_project_document(
     db: Session,
     storage: ObjectStorage,
@@ -513,7 +897,7 @@ def delete_project_document(
     user_id: str,
     document_id: str,
 ) -> dict[str, str]:
-    """Delete a logical document, its versions, and stored object bytes while preserving audit logs."""
+    """Delete a logical document, its versions, chunks, and stored object bytes while preserving audit logs."""
     doc = get_scoped_or_404(
         db, Document, document_id, organization_id, project_id, "Document not found."
     )
@@ -529,6 +913,15 @@ def delete_project_document(
     storage_keys = {doc.storage_key} | {v.storage_key for v in versions}
     doc_title = doc.title
 
+    db.execute(
+        delete(SourceChunk).where(
+            SourceChunk.organization_id == organization_id,
+            SourceChunk.project_id == project_id,
+            SourceChunk.document_id == doc.id,
+        )
+    )
+    db.flush()
+
     for source in db.scalars(
         select(SourceRecordModel).where(
             SourceRecordModel.organization_id == organization_id,
@@ -537,6 +930,7 @@ def delete_project_document(
         )
     ).all():
         source.processing_status = "source_document_deleted"
+        source.content = ""
 
     for v in versions:
         db.delete(v)

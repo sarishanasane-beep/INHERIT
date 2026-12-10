@@ -93,7 +93,7 @@ def test_offline_postgresql_migration_sql_contains_rls_and_fks() -> None:
     assert "scan_status" in sql
     assert "scan_checksum" in sql
     assert "UPDATE documents SET scan_checksum = checksum" in sql
-    for table in TENANT_TABLES:
+    for table in (*TENANT_TABLES, "source_chunks"):
         assert f'ALTER TABLE "{table}" ENABLE ROW LEVEL SECURITY;' in sql
         assert f'ALTER TABLE "{table}" FORCE ROW LEVEL SECURITY;' in sql
 
@@ -149,7 +149,7 @@ def test_live_postgresql_rls_non_superuser_isolation() -> None:
     current_proc = subprocess.run(
         [sys.executable, "-m", "alembic", "current"], env=env, capture_output=True, text=True, check=True
     )
-    assert "20261209_0005" in current_proc.stdout
+    assert "20261210_0006" in current_proc.stdout
 
     admin_engine = create_engine(test_postgres_url, pool_pre_ping=True)
     with admin_engine.begin() as conn:
@@ -259,7 +259,7 @@ def test_live_postgresql_rls_non_superuser_isolation() -> None:
             )
         ).all()
         rls_map = {name: (rls, force) for name, rls, force in rls_tables}
-        for table in TENANT_TABLES:
+        for table in (*TENANT_TABLES, "source_chunks"):
             assert table in rls_map, f"Missing table {table}"
             assert rls_map[table] == (True, True), f"RLS/FORCE RLS mismatch on {table}: {rls_map[table]}"
 
@@ -327,8 +327,26 @@ def test_live_postgresql_rls_non_superuser_isolation() -> None:
         )
         db.execute(
             text(
-                "INSERT INTO documents (id, organization_id, project_id, title, description, document_type, uploaded_by_user_id, current_version, mime_type, file_size, checksum, storage_key, processing_status, created_at, updated_at) "
-                "VALUES ('doc-rls-a', 'org-rls-a', 'proj-rls-a', 'Doc A', '', 'technical_doc', 'u-rls-a', 1, 'text/plain', 10, 'chk', 'key-a', 'processed', now(), now()) ON CONFLICT (id) DO NOTHING"
+                "INSERT INTO documents (id, organization_id, project_id, title, description, document_type, uploaded_by_user_id, current_version, mime_type, file_size, checksum, storage_key, processing_status, parse_status, extraction_status, chunk_count, created_at, updated_at) "
+                "VALUES ('doc-rls-a', 'org-rls-a', 'proj-rls-a', 'Doc A', '', 'technical_doc', 'u-rls-a', 1, 'text/plain', 10, 'chk', 'key-a', 'processed', 'parsed', 'completed', 1, now(), now()) ON CONFLICT (id) DO NOTHING"
+            )
+        )
+        db.execute(
+            text(
+                "INSERT INTO document_versions (id, organization_id, project_id, document_id, version_number, storage_key, checksum, file_size, extracted_text, parse_status, extraction_status, chunk_count, uploaded_by_user_id, created_at, updated_at) "
+                "VALUES ('dv-rls-a', 'org-rls-a', 'proj-rls-a', 'doc-rls-a', 1, 'key-a', 'chk', 10, 'Claim A chunk body', 'parsed', 'completed', 1, 'u-rls-a', now(), now()) ON CONFLICT (id) DO NOTHING"
+            )
+        )
+        db.execute(
+            text(
+                "INSERT INTO source_records (id, organization_id, project_id, source_type, title, content, version, origin, external_ref, access_scope, processing_status, created_at, updated_at) "
+                "VALUES ('src-rls-a', 'org-rls-a', 'proj-rls-a', 'technical_doc', 'Doc A (v1)', 'Claim A chunk body', '1', 'observed_in_record', 'doc-rls-a', 'project', 'ready', now(), now()) ON CONFLICT (id) DO NOTHING"
+            )
+        )
+        db.execute(
+            text(
+                "INSERT INTO source_chunks (id, organization_id, project_id, document_id, document_version_id, source_id, chunk_index, content, content_checksum, start_char, end_char, token_estimate, parser_version, chunker_version, created_at, updated_at) "
+                "VALUES ('chk-rls-a', 'org-rls-a', 'proj-rls-a', 'doc-rls-a', 'dv-rls-a', 'src-rls-a', 0, 'Claim A chunk body', 'chk-sum-a', 0, 18, 4, '1.0.0', '1.0.0', now(), now()) ON CONFLICT (id) DO NOTHING"
             )
         )
         db.execute(
@@ -389,6 +407,8 @@ def test_live_postgresql_rls_non_superuser_isolation() -> None:
             "projects",
             "tasks",
             "documents",
+            "source_records",
+            "source_chunks",
             "knowledge_facts",
             "technical_decisions",
             "handovers",
@@ -420,6 +440,8 @@ def test_live_postgresql_rls_non_superuser_isolation() -> None:
             "projects",
             "tasks",
             "documents",
+            "source_records",
+            "source_chunks",
             "knowledge_facts",
             "technical_decisions",
             "handovers",
@@ -431,12 +453,21 @@ def test_live_postgresql_rls_non_superuser_isolation() -> None:
                 ).scalar_one()
                 == 0
             )
-        # Cross-tenant INSERT rejected by RLS WITH CHECK
+        # Cross-tenant INSERT rejected by RLS WITH CHECK (including source_chunks)
         with pytest.raises(DBAPIError):
             db.execute(
                 text(
                     "INSERT INTO tasks (id, organization_id, project_id, title, description, status, priority, creator_user_id, created_at, updated_at) "
                     "VALUES ('bad-write', 'org-rls-a', 'proj-rls-a', 'Bad', '', 'to_do', 'medium', 'u-rls-b', now(), now())"
+                )
+            )
+        db.rollback()
+        set_tenant_context(db, "org-rls-b")
+        with pytest.raises(DBAPIError):
+            db.execute(
+                text(
+                    "INSERT INTO source_chunks (id, organization_id, project_id, source_id, chunk_index, content, content_checksum, start_char, end_char, token_estimate, parser_version, chunker_version, created_at, updated_at) "
+                    "VALUES ('bad-chk', 'org-rls-a', 'proj-rls-a', 'src-rls-a', 99, 'Cross tenant', 'chk', 0, 12, 3, '1.0.0', '1.0.0', now(), now())"
                 )
             )
         db.rollback()
@@ -447,6 +478,12 @@ def test_live_postgresql_rls_non_superuser_isolation() -> None:
         assert upd.rowcount == 0
         dlt = db.execute(text("DELETE FROM projects WHERE id = 'proj-rls-a'"))
         assert dlt.rowcount == 0
+        chk_upd = db.execute(
+            text("UPDATE source_chunks SET content = 'Tampered' WHERE id = 'chk-rls-a'")
+        )
+        assert chk_upd.rowcount == 0
+        chk_dlt = db.execute(text("DELETE FROM source_chunks WHERE id = 'chk-rls-a'"))
+        assert chk_dlt.rowcount == 0
         db.commit()
 
     # Rollback + single-connection pool cleanup check on PostgreSQL
@@ -480,6 +517,15 @@ def test_live_postgresql_rls_non_superuser_isolation() -> None:
                 text(
                     "INSERT INTO tasks (id, organization_id, project_id, title, description, status, priority, creator_user_id, created_at, updated_at) "
                     "VALUES ('bad-fk', 'org-rls-a', 'proj-rls-b', 'Cross FK', '', 'to_do', 'medium', 'u-rls-a', now(), now())"
+                )
+            )
+        db.rollback()
+        set_tenant_context(db, "org-rls-a")
+        with pytest.raises(IntegrityError):
+            db.execute(
+                text(
+                    "INSERT INTO source_chunks (id, organization_id, project_id, source_id, chunk_index, content, content_checksum, start_char, end_char, token_estimate, parser_version, chunker_version, created_at, updated_at) "
+                    "VALUES ('bad-chk-fk', 'org-rls-a', 'proj-rls-b', 'src-rls-a', 7, 'Cross FK chunk', 'chk', 0, 14, 3, '1.0.0', '1.0.0', now(), now())"
                 )
             )
         db.rollback()
@@ -611,13 +657,26 @@ def test_live_postgresql_rls_non_superuser_isolation() -> None:
             == 403
         )
 
-        # Upload a source document and verify tenant-scoped Worker extraction isolation + execution
+        # Upload a source document, verify persisted source_chunks under NOBYPASSRLS, and check worker isolation
         up_resp = pg_client.post(
             f"/api/v1/organizations/{org_id}/projects/{proj_id}/documents",
             files={"file": ("pg_spec.md", b"PostgreSQL RLS uses transaction-local GUCs.", "text/markdown")},
             headers=hdrs,
         )
         assert up_resp.status_code == 201, up_resp.text
+        pg_doc_id = up_resp.json()["id"]
+        chunks_ok = pg_client.get(
+            f"/api/v1/organizations/{org_id}/projects/{proj_id}/documents/{pg_doc_id}/chunks",
+            headers=hdrs,
+        )
+        assert chunks_ok.status_code == 200 and len(chunks_ok.json()) >= 1
+        assert (
+            pg_client.get(
+                f"/api/v1/organizations/{org_id}/projects/{proj_id}/documents/{pg_doc_id}/chunks",
+                headers=hdrs_b,
+            ).status_code
+            == 404
+        )
         sources = pg_client.get(
             f"/api/v1/organizations/{org_id}/projects/{proj_id}/knowledge/sources", headers=hdrs
         ).json()
@@ -637,8 +696,8 @@ def test_live_postgresql_rls_non_superuser_isolation() -> None:
             db.commit()
             job_id = job.id
 
-        assert process_single_job(sf_pg, job_id, "org-rls-b") == "not_found"
-        assert process_single_job(sf_pg, job_id, org_id) == "succeeded"
+        assert process_single_job(sf_pg, job_id, "org-rls-b", settings=cfg) == "not_found"
+        assert process_single_job(sf_pg, job_id, org_id, settings=cfg) == "succeeded"
         pg_app.state.engine.dispose()
         app_engine.dispose()
         admin_engine.dispose()

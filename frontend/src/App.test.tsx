@@ -318,4 +318,191 @@ describe("INHERIT Frontend", () => {
     fireEvent.click(screen.getByRole("button", { name: /acknowledge handover/i }));
     expect(await screen.findByRole("status")).toHaveTextContent(/acknowledged/i);
   });
+
+  it("supports document chunk inspection, background job retry/cancel, and knowledge human review with span highlight", async () => {
+    sessionStorage.setItem("inherit_dev_token", "tok-admin");
+    sessionStorage.setItem(
+      "inherit_dev_user",
+      JSON.stringify({ id: "u-1", email: "lead@example.com", display_name: "Lead" })
+    );
+
+    let reviewStatus = "unreviewed";
+    let validationStatus = "verified_against_source";
+    let jobStatus = "failed";
+
+    const fetchMock = vi.fn((url: string, init?: RequestInit) => {
+      if (url.endsWith("/organizations")) {
+        return mockJsonResponse([
+          { id: "org-1", name: "PulseBridge", slug: "pulsebridge", owner_user_id: "u-1", ai_daily_token_limit: 100000, role: "org_owner" },
+        ]);
+      }
+      if (url.endsWith("/organizations/org-1/projects")) {
+        return mockJsonResponse([
+          { id: "proj-1", organization_id: "org-1", name: "Telemetry", slug: "telemetry", description: "Desc", goals: "Zero drops", tech_stack: "FastAPI", status: "active", repository_url: null, role: "project_owner" },
+        ]);
+      }
+      if (url.endsWith("/documents") && (!init?.method || init.method === "GET")) {
+        return mockJsonResponse([
+          {
+            id: "doc-1",
+            organization_id: "org-1",
+            project_id: "proj-1",
+            title: "Runbook CSV",
+            description: "",
+            document_type: "technical_doc",
+            current_version: 1,
+            mime_type: "text/csv",
+            file_size: 96,
+            checksum: "chk-1",
+            scan_status: "clean",
+            processing_status: "parse_failed",
+            parse_status: "failed",
+            extraction_status: "failed",
+            ingestion_error: "Uploaded PDF contains no extractable text layer.",
+            chunk_count: 1,
+            created_at: "2026-12-10T00:00:00Z",
+          },
+        ]);
+      }
+      if (url.endsWith("/documents/doc-1/chunks")) {
+        return mockJsonResponse([
+          {
+            id: "chunk-1",
+            chunk_index: 0,
+            page_number: null,
+            section_title: "Failover",
+            row_range: "rows 1-1",
+            start_char: 0,
+            end_char: 46,
+            token_estimate: 10,
+            checksum: "ch-1",
+            content: "Row 1: service=ReplayWorker | timeout=30s",
+          },
+        ]);
+      }
+      if (url.endsWith("/jobs")) {
+        return mockJsonResponse([
+          {
+            id: "job-1",
+            job_type: "ingest_document_version",
+            status: jobStatus,
+            attempt_count: 1,
+            max_attempts: 3,
+            error_category: jobStatus === "failed" ? "DocumentParseError" : null,
+            safe_error_message: jobStatus === "failed" ? "Temporary failure" : null,
+            created_at: "2026-12-10T00:00:00Z",
+          },
+        ]);
+      }
+      if (url.includes("/jobs/job-1/retry")) {
+        jobStatus = "queued";
+        return mockJsonResponse({ id: "job-1", job_type: "ingest_document_version", status: jobStatus, attempt_count: 1, max_attempts: 3, created_at: "2026-12-10T00:00:00Z" });
+      }
+      if (url.includes("/jobs/job-1/cancel")) {
+        jobStatus = "cancelled";
+        return mockJsonResponse({ id: "job-1", job_type: "ingest_document_version", status: jobStatus, attempt_count: 1, max_attempts: 3, created_at: "2026-12-10T00:00:00Z" });
+      }
+      if (url.includes("/knowledge/facts?") || url.endsWith("/knowledge/facts")) {
+        return mockJsonResponse([
+          {
+            id: "fact-1",
+            record_kind: "extracted",
+            claim_type: "parameter_change",
+            claim_text: "Replay timeout is 30 seconds.",
+            origin: "observed_in_record",
+            validation_status: validationStatus,
+            review_status: reviewStatus,
+            source_ids: ["src-1"],
+            supporting_text: "timeout 30 seconds",
+            semantic_support_assessed: false,
+            contradicts_fact_ids: [],
+            superseded_by_id: null,
+          },
+        ]);
+      }
+      if (url.endsWith("/knowledge/facts/fact-1")) {
+        return mockJsonResponse({
+          id: "fact-1",
+          record_kind: "extracted",
+          claim_type: "parameter_change",
+          claim_text: "Replay timeout is 30 seconds.",
+          origin: "observed_in_record",
+          validation_status: validationStatus,
+          review_status: reviewStatus,
+          source_ids: ["src-1"],
+          supporting_text: "timeout 30 seconds",
+          semantic_support_assessed: false,
+          contradicts_fact_ids: [],
+          superseded_by_id: null,
+          sources: [
+            {
+              id: "src-1",
+              source_type: "technical_doc",
+              title: "Runbook CSV",
+              version: "1",
+              origin: "observed_in_record",
+              processing_status: "ready",
+              content: "Worker uses timeout 30 seconds for flush.",
+            },
+          ],
+          corrections: [],
+        });
+      }
+      if (url.endsWith("/knowledge/facts/fact-1/review")) {
+        const body = JSON.parse(String(init?.body || "{}"));
+        if (body.action === "confirm_human_reviewed") {
+          reviewStatus = "human_reviewed";
+        } else if (body.action === "mark_contradicted") {
+          validationStatus = "contradicted";
+        }
+        return mockJsonResponse({
+          id: "fact-1",
+          record_kind: "extracted",
+          claim_type: "parameter_change",
+          claim_text: "Replay timeout is 30 seconds.",
+          origin: "observed_in_record",
+          validation_status: validationStatus,
+          review_status: reviewStatus,
+          source_ids: ["src-1"],
+          supporting_text: "timeout 30 seconds",
+          semantic_support_assessed: false,
+          contradicts_fact_ids: [],
+          superseded_by_id: null,
+        });
+      }
+      return mockJsonResponse([]);
+    });
+
+    vi.stubGlobal("fetch", fetchMock);
+    render(<App />);
+
+    expect(await screen.findByText("Telemetry")).toBeInTheDocument();
+
+    // Documents: inspect parse failure message, chunks, and retry/cancel job controls
+    fireEvent.click(screen.getByRole("button", { name: /^documents$/i }));
+    expect(await screen.findByText(/no extractable text layer/i)).toBeInTheDocument();
+    expect(screen.getByRole("checkbox", { name: /run ingestion asynchronously in background worker/i })).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: /inspect chunks/i }));
+    expect(await screen.findByText(/Chunk #1/i)).toBeInTheDocument();
+    expect(screen.getByText(/Row 1: service=ReplayWorker/i)).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: /retry job/i }));
+    expect(await screen.findByRole("button", { name: /cancel job/i })).toBeInTheDocument();
+
+    // Knowledge: exact span match highlight + human review status transitions
+    fireEvent.click(screen.getByRole("button", { name: /^knowledge$/i }));
+    fireEvent.click(await screen.findByRole("button", { name: /inspect evidence/i }));
+    expect(await screen.findByText(/Exact span match at char 12/i)).toBeInTheDocument();
+    expect(screen.getByText(/Matched quote:/i)).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: /confirm human review/i }));
+    expect(await screen.findByRole("status")).toHaveTextContent(/review status updated/i);
+    expect(await screen.findByText(/human reviewed/i)).toBeInTheDocument();
+
+    // Signing out hides tenant data and clears auth session
+    fireEvent.click(screen.getByTitle(/sign out/i));
+    expect(await screen.findByRole("button", { name: /sign in/i })).toBeInTheDocument();
+    expect(screen.queryByText("Runbook CSV")).not.toBeInTheDocument();
+  });
 });

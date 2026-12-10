@@ -219,6 +219,7 @@ export function AssistantPanel({ token, baseProjectPath, onError, onNotice }: Pr
                         className="rounded border border-slate-200 bg-white px-2 py-0.5 text-[11px] text-slate-700"
                       >
                         [{c.record_type}] {c.title}
+                        {c.location_label ? ` (${c.location_label})` : ""}
                       </span>
                     ))}
                   </div>
@@ -245,6 +246,7 @@ export function AssistantPanel({ token, baseProjectPath, onError, onNotice }: Pr
                   className="rounded border border-slate-200 bg-slate-50 px-2 py-0.5 text-xs text-slate-700"
                 >
                   [{c.record_type}] {c.title}
+                  {c.location_label ? ` (${c.location_label})` : ""}
                 </span>
               ))}
             </div>

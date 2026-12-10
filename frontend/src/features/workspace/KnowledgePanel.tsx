@@ -17,6 +17,27 @@ interface Props {
   onNotice: (msg: string | null) => void;
 }
 
+function renderHighlightedExcerpt(content: string, needle: string) {
+  const cleanNeedle = needle.trim();
+  if (!cleanNeedle || cleanNeedle.length < 4) {
+    return content;
+  }
+  const idx = content.indexOf(cleanNeedle);
+  if (idx === -1) {
+    return content;
+  }
+  const before = content.slice(0, idx);
+  const match = content.slice(idx, idx + cleanNeedle.length);
+  const after = content.slice(idx + cleanNeedle.length);
+  return (
+    <>
+      {before}
+      <mark className="rounded bg-amber-200 px-0.5 text-slate-900">{match}</mark>
+      {after}
+    </>
+  );
+}
+
 export function KnowledgePanel({ token, baseProjectPath, onError, onNotice }: Props) {
   const qc = useQueryClient();
   const [queryText, setQueryText] = useState("");
@@ -67,10 +88,17 @@ export function KnowledgePanel({ token, baseProjectPath, onError, onNotice }: Pr
     queryKey: ["knowledge-search", baseProjectPath, queryText],
     enabled: Boolean(baseProjectPath && queryText.trim().length >= 2),
     queryFn: () =>
-      apiRequest<Array<{ record_type: string; record_id: string; title: string; snippet: string }>>(
-        `${baseProjectPath}/knowledge/search?q=${encodeURIComponent(queryText.trim())}`,
-        { token }
-      ),
+      apiRequest<
+        Array<{
+          record_type: string;
+          record_id: string;
+          title: string;
+          snippet: string;
+          origin?: string | null;
+          validation_status?: string | null;
+          location_label?: string | null;
+        }>
+      >(`${baseProjectPath}/knowledge/search?q=${encodeURIComponent(queryText.trim())}`, { token }),
   });
 
   const extractMut = useMutation({
@@ -84,7 +112,32 @@ export function KnowledgePanel({ token, baseProjectPath, onError, onNotice }: Pr
       onError(null);
       onNotice("Extracted knowledge facts and verified evidence spans.");
       qc.invalidateQueries({ queryKey: ["facts", baseProjectPath] });
+      qc.invalidateQueries({ queryKey: ["documents", baseProjectPath] });
       qc.invalidateQueries({ queryKey: ["overview", baseProjectPath] });
+    },
+    onError: (err) => onError(err.message),
+  });
+
+  const reviewFactMut = useMutation({
+    mutationFn: ({
+      factId,
+      action,
+    }: {
+      factId: string;
+      action: "confirm_human_reviewed" | "mark_contradicted" | "mark_unresolved";
+    }) =>
+      apiRequest(`${baseProjectPath}/knowledge/facts/${factId}/review`, {
+        method: "POST",
+        token,
+        body: JSON.stringify({ action, notes: `Updated via workspace (${action}).` }),
+      }),
+    onSuccess: () => {
+      onError(null);
+      onNotice("Knowledge fact review status updated.");
+      qc.invalidateQueries({ queryKey: ["facts", baseProjectPath] });
+      if (selectedFactId) {
+        qc.invalidateQueries({ queryKey: ["fact-detail", baseProjectPath, selectedFactId] });
+      }
     },
     onError: (err) => onError(err.message),
   });
@@ -138,6 +191,7 @@ export function KnowledgePanel({ token, baseProjectPath, onError, onNotice }: Pr
   const facts = factsQuery.data ?? [];
   const sources = sourcesQuery.data ?? [];
   const pendingCorrections = (correctionsQuery.data ?? []).filter((c) => c.status === "pending");
+  const contradictedCount = facts.filter((f) => f.validation_status === "contradicted").length;
 
   return (
     <section className="space-y-6">
@@ -159,11 +213,13 @@ export function KnowledgePanel({ token, baseProjectPath, onError, onNotice }: Pr
           className="rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs"
         >
           <option value="">All validation statuses</option>
-          <option value="source_verified">source_verified</option>
           <option value="verified_against_source">verified_against_source</option>
           <option value="contradicted">contradicted</option>
-          <option value="model_derived_not_source_verified">model_derived_not_source_verified</option>
           <option value="unresolved">unresolved</option>
+          <option value="superseded">superseded</option>
+          <option value="rejected">rejected</option>
+          <option value="source_verified">source_verified</option>
+          <option value="model_derived_not_source_verified">model_derived_not_source_verified</option>
         </select>
         <select
           aria-label="Filter by claim type"
@@ -172,25 +228,67 @@ export function KnowledgePanel({ token, baseProjectPath, onError, onNotice }: Pr
           className="rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs"
         >
           <option value="">All claim types</option>
+          <option value="project_fact">project_fact</option>
+          <option value="technical_decision">technical_decision</option>
+          <option value="parameter_change">parameter_change</option>
+          <option value="risk">risk</option>
+          <option value="open_question">open_question</option>
+          <option value="responsibility">responsibility</option>
+          <option value="implementation_detail">implementation_detail</option>
+          <option value="dependency">dependency</option>
+          <option value="contradiction">contradiction</option>
           <option value="architecture">architecture</option>
           <option value="system_behavior">system_behavior</option>
-          <option value="decision">decision</option>
-          <option value="task_state">task_state</option>
-          <option value="risk">risk</option>
         </select>
       </div>
+
+      {contradictedCount > 0 && (
+        <div
+          role="status"
+          className="rounded-xl border border-rose-200 bg-rose-50 px-4 py-2.5 text-xs text-rose-900"
+        >
+          <strong>{contradictedCount} contradicted knowledge record(s)</strong> preserve conflicting
+          statements for explicit human resolution. Inspect linked sources before treating either side as settled.
+        </div>
+      )}
+
+      {searchQuery.isError && (
+        <div role="alert" className="rounded-xl border border-rose-200 bg-rose-50 p-3 text-xs text-rose-800">
+          Search failed.{" "}
+          <button type="button" onClick={() => searchQuery.refetch()} className="font-semibold underline">
+            Retry search
+          </button>
+        </div>
+      )}
 
       {searchQuery.data && (
         <div className="space-y-2 rounded-xl border border-slate-200 bg-white p-4">
           <h3 className="text-xs font-semibold uppercase tracking-wide text-slate-500">
             Search Results ({searchQuery.data.length})
           </h3>
+          {searchQuery.data.length === 0 && (
+            <p className="text-xs text-slate-500">No permitted project evidence matched &quot;{queryText.trim()}&quot;.</p>
+          )}
           {searchQuery.data.map((hit) => (
-            <div key={hit.record_id} className="rounded border border-slate-100 bg-slate-50 p-2.5 text-xs">
-              <div className="font-semibold text-slate-900">
-                [{hit.record_type}] {hit.title}
+            <div
+              key={`${hit.record_type}-${hit.record_id}-${hit.location_label ?? ""}`}
+              className="rounded border border-slate-100 bg-slate-50 p-2.5 text-xs"
+            >
+              <div className="flex flex-wrap items-center justify-between gap-1.5">
+                <div className="font-semibold text-slate-900">
+                  [{hit.record_type}] {hit.title}
+                </div>
+                <div className="flex flex-wrap items-center gap-1">
+                  {hit.location_label && (
+                    <span className="rounded border border-slate-200 bg-white px-1.5 py-0.5 text-[10px] text-slate-600">
+                      {hit.location_label}
+                    </span>
+                  )}
+                  {hit.origin && <StatusBadge value={hit.origin} kind="origin" />}
+                  {hit.validation_status && <StatusBadge value={hit.validation_status} kind="validation" />}
+                </div>
               </div>
-              <div className="mt-0.5 text-slate-600">{hit.snippet}</div>
+              <div className="mt-1 text-slate-600">{hit.snippet}</div>
             </div>
           ))}
         </div>
@@ -202,11 +300,18 @@ export function KnowledgePanel({ token, baseProjectPath, onError, onNotice }: Pr
           <h3 className="text-sm font-semibold text-slate-900">
             Knowledge Facts &amp; Claims ({facts.length})
           </h3>
+          {factsQuery.isLoading && (
+            <p className="text-xs text-slate-500">Loading knowledge records...</p>
+          )}
           {facts.map((f) => (
             <div
               key={f.id}
               className={`rounded-xl border p-4 ${
-                selectedFactId === f.id ? "border-slate-900 bg-slate-50" : "border-slate-200 bg-white"
+                selectedFactId === f.id
+                  ? "border-slate-900 bg-slate-50"
+                  : f.validation_status === "contradicted"
+                  ? "border-rose-200 bg-white"
+                  : "border-slate-200 bg-white"
               }`}
             >
               <div className="flex flex-wrap items-center justify-between gap-2">
@@ -217,6 +322,11 @@ export function KnowledgePanel({ token, baseProjectPath, onError, onNotice }: Pr
                   <span className="rounded bg-slate-100 px-1.5 py-0.5 text-[11px] text-slate-600">
                     {f.claim_type}
                   </span>
+                  {f.location_label && (
+                    <span className="rounded border border-slate-200 bg-slate-50 px-1.5 py-0.5 text-[11px] text-slate-600">
+                      {f.location_label}
+                    </span>
+                  )}
                 </div>
                 <button
                   type="button"
@@ -232,33 +342,156 @@ export function KnowledgePanel({ token, baseProjectPath, onError, onNotice }: Pr
                   &ldquo;{f.supporting_text}&rdquo;
                 </blockquote>
               )}
+              <div className="mt-2 flex flex-wrap items-center gap-2 text-[11px] text-slate-500">
+                {f.origin === "ai_generated_interpretation" || f.record_kind === "derived" ? (
+                  <span className="text-indigo-700">
+                    AI interpretation (not a verified direct source fact)
+                  </span>
+                ) : !f.semantic_support_assessed ? (
+                  <span>Verbatim span matched in source; human review recommended</span>
+                ) : (
+                  <span className="text-emerald-700">Human-reviewed against source</span>
+                )}
+                {f.superseded_by_id && (
+                  <button
+                    type="button"
+                    onClick={() => setSelectedFactId(f.superseded_by_id!)}
+                    className="font-medium text-sky-700 underline"
+                  >
+                    View superseding record
+                  </button>
+                )}
+                {(f.contradicts_fact_ids?.length ?? 0) > 0 && (
+                  <span className="font-medium text-rose-700">
+                    Conflicts with {f.contradicts_fact_ids!.length} record(s)
+                  </span>
+                )}
+              </div>
             </div>
           ))}
-          {facts.length === 0 && (
+          {!factsQuery.isLoading && facts.length === 0 && (
             <p className="text-sm text-slate-500">No facts match the selected filters.</p>
           )}
         </div>
 
-        {/* Evidence Detail + Corrections */}
+        {/* Evidence Detail + Human Review + Corrections */}
         <div className="space-y-4 lg:col-span-2">
           <div className="rounded-xl border border-slate-200 bg-white p-4">
             <h3 className="text-sm font-semibold text-slate-900">Evidence &amp; Provenance Detail</h3>
+            {factDetailQuery.isLoading && selectedFactId && (
+              <p className="mt-2 text-xs text-slate-500">Loading source evidence...</p>
+            )}
             {factDetailQuery.data ? (
               <div className="mt-3 space-y-3 text-xs">
+                <div className="flex flex-wrap gap-1.5">
+                  <StatusBadge value={factDetailQuery.data.origin} kind="origin" />
+                  <StatusBadge value={factDetailQuery.data.validation_status} kind="validation" />
+                  {factDetailQuery.data.location_label && (
+                    <span className="rounded border border-slate-200 bg-slate-50 px-1.5 py-0.5 text-[11px] text-slate-700">
+                      {factDetailQuery.data.location_label}
+                    </span>
+                  )}
+                </div>
                 <p className="font-medium text-slate-900">{factDetailQuery.data.claim_text}</p>
+
+                {factDetailQuery.data.derivation_description && (
+                  <p className="rounded border border-indigo-100 bg-indigo-50 p-2 text-[11px] text-indigo-900">
+                    Derivation: {factDetailQuery.data.derivation_description}
+                  </p>
+                )}
+
+                {factDetailQuery.data.cited_chunk && (
+                  <div className="rounded border border-sky-200 bg-sky-50/50 p-2.5">
+                    <div className="font-semibold text-sky-900">
+                      Cited Chunk #{factDetailQuery.data.cited_chunk.chunk_index + 1} (chars{" "}
+                      {factDetailQuery.data.cited_chunk.start_char}-
+                      {factDetailQuery.data.cited_chunk.end_char})
+                    </div>
+                    <p className="mt-1 whitespace-pre-wrap text-slate-700">
+                      {renderHighlightedExcerpt(
+                        factDetailQuery.data.cited_chunk.content,
+                        factDetailQuery.data.supporting_text
+                      )}
+                    </p>
+                  </div>
+                )}
+
                 <div className="space-y-1.5">
                   <div className="font-semibold text-slate-700">
                     Linked Source Records ({factDetailQuery.data.sources.length})
                   </div>
-                  {factDetailQuery.data.sources.map((src) => (
-                    <div key={src.id} className="rounded border border-slate-200 bg-slate-50 p-2.5">
-                      <div className="font-semibold text-slate-800">
-                        [{src.source_type}] {src.title} (v{src.version})
+                  {factDetailQuery.data.sources.map((src) => {
+                    const matchIdx =
+                      factDetailQuery.data!.supporting_text.trim().length >= 4
+                        ? src.content.indexOf(factDetailQuery.data!.supporting_text.trim())
+                        : -1;
+                    return (
+                      <div key={src.id} className="rounded border border-slate-200 bg-slate-50 p-2.5">
+                        <div className="flex flex-wrap items-center justify-between gap-1">
+                          <span className="font-semibold text-slate-800">
+                            [{src.source_type}] {src.title} (v{src.version})
+                          </span>
+                          {matchIdx !== -1 && (
+                            <span className="rounded bg-amber-100 px-1.5 py-0.5 text-[10px] font-medium text-amber-900">
+                              Exact span match at char {matchIdx}
+                            </span>
+                          )}
+                        </div>
+                        <p className="mt-1 whitespace-pre-wrap text-slate-600">{src.content}</p>
+                        {matchIdx !== -1 && (
+                          <div className="mt-1.5 text-[11px] text-slate-700">
+                            Matched quote:{" "}
+                            <mark className="rounded bg-amber-200 px-1 py-0.5 text-slate-900">
+                              {factDetailQuery.data!.supporting_text.trim()}
+                            </mark>
+                          </div>
+                        )}
                       </div>
-                      <p className="mt-1 whitespace-pre-wrap text-slate-600">{src.content}</p>
-                    </div>
-                  ))}
+                    );
+                  })}
                 </div>
+
+                {factDetailQuery.data.validation_status !== "superseded" &&
+                  factDetailQuery.data.validation_status !== "rejected" && (
+                    <div className="flex flex-wrap gap-1.5 border-t border-slate-100 pt-2">
+                      <button
+                        type="button"
+                        onClick={() =>
+                          reviewFactMut.mutate({
+                            factId: factDetailQuery.data!.id,
+                            action: "confirm_human_reviewed",
+                          })
+                        }
+                        className="rounded bg-emerald-700 px-2.5 py-1 text-[11px] font-medium text-white"
+                      >
+                        Confirm Human Review
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          reviewFactMut.mutate({
+                            factId: factDetailQuery.data!.id,
+                            action: "mark_contradicted",
+                          })
+                        }
+                        className="rounded border border-rose-200 bg-rose-50 px-2.5 py-1 text-[11px] font-medium text-rose-800"
+                      >
+                        Flag Contradicted
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          reviewFactMut.mutate({
+                            factId: factDetailQuery.data!.id,
+                            action: "mark_unresolved",
+                          })
+                        }
+                        className="rounded border border-slate-300 bg-white px-2.5 py-1 text-[11px] text-slate-700"
+                      >
+                        Mark Unresolved
+                      </button>
+                    </div>
+                  )}
 
                 <form
                   onSubmit={(e: FormEvent) => {
@@ -267,7 +500,7 @@ export function KnowledgePanel({ token, baseProjectPath, onError, onNotice }: Pr
                   }}
                   className="space-y-2 border-t border-slate-100 pt-3"
                 >
-                  <div className="font-semibold text-slate-700">Request Correction</div>
+                  <div className="font-semibold text-slate-700">Request Correction (Preserves History)</div>
                   <input
                     placeholder="Reason for correction"
                     value={correctionReason}
@@ -291,7 +524,7 @@ export function KnowledgePanel({ token, baseProjectPath, onError, onNotice }: Pr
               </div>
             ) : (
               <p className="mt-2 text-xs text-slate-500">
-                Select "Inspect Evidence" on any fact to review linked sources and request corrections.
+                Select &quot;Inspect Evidence&quot; on any fact to review linked sources and request corrections.
               </p>
             )}
           </div>
@@ -364,6 +597,7 @@ export function KnowledgePanel({ token, baseProjectPath, onError, onNotice }: Pr
               <div className="font-semibold text-slate-900">{s.title}</div>
               <div className="text-slate-500">
                 {s.source_type} v{s.version} | {s.origin} | {s.processing_status}
+                {s.parser_name ? ` | ${s.parser_name}` : ""}
               </div>
             </div>
             <button

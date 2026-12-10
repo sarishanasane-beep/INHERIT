@@ -12,7 +12,7 @@ from sqlalchemy import select, update
 from sqlalchemy.orm import Session, sessionmaker
 
 from backend.app.ai.providers.factory import build_ai_provider
-from backend.app.core.config import get_settings
+from backend.app.core.config import Settings, get_settings
 from backend.app.core.logging import configure_logging
 from backend.app.core.metrics import metrics_registry
 from backend.app.db.base import utc_now
@@ -22,7 +22,10 @@ from backend.app.models.operations import BackgroundJob
 from backend.app.models.tenancy import Organization, Project, ProjectMember
 from backend.app.security.rbac import PROJECT_WRITE_ROLES
 from backend.app.security.uploads import build_malware_scanner
-from backend.app.services.document_service import run_document_version_scan
+from backend.app.services.document_service import (
+    ingest_stored_document_version,
+    run_document_version_scan,
+)
 from backend.app.services.knowledge_service import extract_claims_from_source
 
 logger = logging.getLogger("inherit.worker")
@@ -83,10 +86,36 @@ def cancel_tenant_job(
     return job
 
 
+def retry_tenant_job(
+    db: Session,
+    organization_id: str,
+    job_id: str,
+) -> BackgroundJob | None:
+    """Schedule a failed or cancelled tenant job for bounded retry without crossing tenants."""
+    job = db.scalar(
+        select(BackgroundJob).where(
+            BackgroundJob.id == job_id,
+            BackgroundJob.organization_id == organization_id,
+        )
+    )
+    if job is None:
+        return None
+    if job.status in {"failed", "cancelled"}:
+        if job.attempt_count >= job.max_attempts:
+            job.max_attempts = job.attempt_count + 1
+        job.status = "retry_scheduled"
+        job.completed_at = None
+        job.error_category = None
+        job.safe_error_message = None
+    return job
+
+
 def process_single_job(
     session_factory: sessionmaker[Session],
     job_id: str,
     organization_id: str,
+    *,
+    settings: Settings | None = None,
 ) -> str:
     """Execute one queued job inside an explicit tenant-local transaction."""
     if not organization_id or not organization_id.strip():
@@ -144,6 +173,8 @@ def process_single_job(
         )
 
         deferred_scan_retry = False
+        terminal_parse_failure = False
+        terminal_parse_message: str | None = None
         try:
             # Isolate domain writes in a SAVEPOINT so mid-job crashes roll back cleanly
             # while still recording attempt_count and failure metadata on the job row.
@@ -187,6 +218,57 @@ def process_single_job(
                             actor_user_id=actor_user_id,
                         )
                     )
+                elif job.job_type == "ingest_document_version":
+                    if not job.project_id:
+                        raise ValueError("Job missing required project_id.")
+                    project = db.scalar(
+                        select(Project).where(
+                            Project.organization_id == job.organization_id,
+                            Project.id == job.project_id,
+                        )
+                    )
+                    if project is None or project.status != "active":
+                        raise ValueError("Target project is missing or inactive.")
+                    actor_user_id = str(payload.get("actor_user_id", "")).strip()
+                    document_id = str(payload.get("document_id", "")).strip()
+                    version_number = int(payload.get("version_number", 0))
+                    if not actor_user_id or not document_id or version_number < 1:
+                        raise ValueError("Ingestion job missing actor_user_id, document_id, or version_number.")
+                    member = db.scalar(
+                        select(ProjectMember).where(
+                            ProjectMember.organization_id == job.organization_id,
+                            ProjectMember.project_id == job.project_id,
+                            ProjectMember.user_id == actor_user_id,
+                        )
+                    )
+                    if member is None or member.role not in PROJECT_WRITE_ROLES:
+                        raise PermissionError("Actor no longer holds project write access.")
+                    cfg = settings or get_settings()
+                    _, version, source, _ = ingest_stored_document_version(
+                        db=db,
+                        storage=build_object_storage(cfg),
+                        organization_id=job.organization_id,
+                        project_id=job.project_id,
+                        document_id=document_id,
+                        version_number=version_number,
+                        actor_user_id=actor_user_id,
+                        force_reprocess=bool(payload.get("force_reprocess", False)),
+                    )
+                    if version.parse_status == "failed":
+                        terminal_parse_failure = True
+                        terminal_parse_message = version.ingestion_error or "Document parsing failed."
+                    elif version.parse_status == "parsed" and bool(payload.get("auto_extract", False)):
+                        provider = build_ai_provider(cfg)
+                        asyncio.run(
+                            extract_claims_from_source(
+                                db=db,
+                                provider=provider,
+                                organization_id=job.organization_id,
+                                project_id=job.project_id,
+                                source_id=source.id,
+                                actor_user_id=actor_user_id,
+                            )
+                        )
                 elif job.job_type == "scan_document_version":
                     if not job.project_id:
                         raise ValueError("Job missing required project_id.")
@@ -212,7 +294,7 @@ def process_single_job(
                     )
                     if member is None or member.role not in PROJECT_WRITE_ROLES:
                         raise PermissionError("Actor no longer holds project write access.")
-                    cfg = get_settings()
+                    cfg = settings or get_settings()
                     scanned = run_document_version_scan(
                         db=db,
                         storage=build_object_storage(cfg),
@@ -229,7 +311,13 @@ def process_single_job(
                 else:
                     raise ValueError(f"Unsupported job_type '{job.job_type}'.")
 
-            if deferred_scan_retry:
+            if terminal_parse_failure:
+                job.error_category = "DocumentParseError"
+                job.safe_error_message = (terminal_parse_message or "Document parsing failed.")[:500]
+                job.status = "failed"
+                job.completed_at = utc_now()
+                metrics_registry.increment("worker_jobs_failed_total")
+            elif deferred_scan_retry:
                 job.error_category = "MalwareScannerUnavailable"
                 if job.attempt_count < job.max_attempts:
                     job.status = "retry_scheduled"
@@ -316,6 +404,7 @@ def claim_and_process_next_job(
     session_factory: sessionmaker[Session],
     *,
     retry_backoff_base_seconds: float = 2.0,
+    settings: Settings | None = None,
 ) -> str | None:
     """Poll queued/retryable jobs per tenant without bypassing PostgreSQL RLS."""
     with session_factory() as db:
@@ -347,7 +436,7 @@ def claim_and_process_next_job(
                     next_job_id = candidate.id
                     break
         if next_job_id is not None:
-            return process_single_job(session_factory, next_job_id, org_id)
+            return process_single_job(session_factory, next_job_id, org_id, settings=settings)
     return None
 
 

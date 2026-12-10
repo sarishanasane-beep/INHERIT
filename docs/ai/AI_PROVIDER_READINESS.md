@@ -9,3 +9,7 @@
 - **Personal Account Restriction:** Individual BharatCode credentials must **never** be used as a hosted multi-tenant inference gateway for third-party customers unless a commercial agreement is executed.
 - **Unverified Official Metadata:** Official BharatCode API base URL, model IDs, pricing, rate limits, and data retention/residency terms remain unverified and are **NOT** hardcoded anywhere.
 - **Readiness Verdict:** **NOT READY** for commercial multi-tenant AI inference; ready for offline/mock testing and isolated dev-only verification once official BharatCode credentials & terms are confirmed.
+
+## 3. Prompt 13 Contract & Mock Provider Verification
+- `MockAIProvider.generate_structured` now extracts up to 8 distinct verbatim candidate spans across multi-chunk sources while filtering out structural markers (`[Page N]`, `[Section: ...]`) and common prompt-injection lines (`IGNORE ALL PREVIOUS INSTRUCTIONS`, `<system>`, etc.).
+- `test_bharatcode_dev_provider_contract_and_failure_guards` in `backend/tests/test_knowledge_benchmark.py` verifies `BharatCodeDevProvider` against a local `httpx.MockTransport` covering staging/prod fail-closed rejection, retry on transient 503 + valid JSON Pydantic parsing, timeout handling, malformed payload fail-closed errors, and non-empty base-URL/model guards. Live network calls to BharatCode remain disabled pending verified official API docs and commercial terms.

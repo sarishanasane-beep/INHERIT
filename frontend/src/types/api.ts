@@ -90,8 +90,15 @@ export interface DocumentItem {
   file_size: number;
   checksum: string;
   processing_status: string;
+  parse_status?: string;
+  extraction_status?: string;
+  parser_name?: string | null;
+  parser_version?: string | null;
+  chunk_count?: number;
+  ingestion_error?: string | null;
   scan_status?: string;
   scan_engine?: string | null;
+  latest_job_id?: string | null;
   created_at: string;
 }
 
@@ -100,8 +107,51 @@ export interface DocumentVersionItem {
   version_number: number;
   checksum: string;
   file_size: number;
+  parse_status?: string;
+  extraction_status?: string;
+  parser_name?: string | null;
+  parser_version?: string | null;
+  chunker_version?: string | null;
+  page_count?: number | null;
+  chunk_count?: number;
+  ingestion_error?: string | null;
   scan_status?: string;
   scan_engine?: string | null;
+  created_at: string;
+}
+
+export interface SourceChunkItem {
+  id: string;
+  source_id: string;
+  document_id?: string | null;
+  document_version_id?: string | null;
+  chunk_index: number;
+  content: string;
+  content_checksum: string;
+  page_number?: number | null;
+  section_title?: string | null;
+  row_range?: string | null;
+  start_char: number;
+  end_char: number;
+  token_estimate: number;
+  parser_version: string;
+  chunker_version: string;
+  created_at: string;
+}
+
+export interface BackgroundJobItem {
+  id: string;
+  organization_id: string;
+  project_id?: string | null;
+  job_type: string;
+  status: string;
+  attempt_count: number;
+  max_attempts: number;
+  idempotency_key?: string | null;
+  error_category?: string | null;
+  safe_error_message?: string | null;
+  started_at?: string | null;
+  completed_at?: string | null;
   created_at: string;
 }
 
@@ -139,9 +189,16 @@ export interface KnowledgeFactItem {
   validation_status: string;
   review_status: string;
   source_ids: string[];
+  supporting_fact_ids?: string[];
   supporting_text: string;
+  derivation_description?: string;
   semantic_support_assessed: boolean;
   superseded_by_id: string | null;
+  chunk_id?: string | null;
+  location_label?: string | null;
+  contradicts_fact_ids?: string[];
+  model_id?: string | null;
+  prompt_version?: string | null;
 }
 
 export interface SourceItem {
@@ -151,6 +208,9 @@ export interface SourceItem {
   version: string;
   origin: string;
   processing_status: string;
+  parser_name?: string | null;
+  parser_version?: string | null;
+  chunker_version?: string | null;
   content: string;
   created_at?: string;
 }
@@ -167,6 +227,17 @@ export interface CorrectionRequestItem {
 }
 
 export interface KnowledgeFactDetailItem extends KnowledgeFactItem {
+  cited_chunk?: {
+    id: string;
+    source_id: string;
+    chunk_index: number;
+    content: string;
+    page_number?: number | null;
+    section_title?: string | null;
+    row_range?: string | null;
+    start_char: number;
+    end_char: number;
+  } | null;
   sources: SourceItem[];
   corrections: CorrectionRequestItem[];
 }
@@ -185,6 +256,9 @@ export interface AssistantCitation {
   record_id: string;
   record_type: string;
   title: string;
+  origin?: string | null;
+  validation_status?: string | null;
+  location_label?: string | null;
 }
 
 export interface MessageItem {

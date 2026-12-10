@@ -1,4 +1,4 @@
-"""Permission-filtered keyword retrieval across permitted project knowledge."""
+"""Permission-filtered keyword retrieval across permitted project knowledge and chunks."""
 
 from __future__ import annotations
 
@@ -16,6 +16,7 @@ from backend.app.models.knowledge import (
     DocumentVersion,
     KnowledgeFact,
     OpenQuestion,
+    SourceChunk,
     SourceRecordModel,
     TechnicalDecision,
 )
@@ -63,10 +64,19 @@ _STOPWORDS = {
     "was",
     "were",
 }
+_BLOCKED_SOURCE_PROCESSING_STATES = {
+    "source_document_deleted",
+    "queued",
+    "parse_failed",
+    "no_meaningful_text",
+    "quarantined_pending_scan",
+    "quarantined_infected",
+    "quarantined_scan_failed",
+}
 
 
 class RetrievalHit(BaseModel):
-    """Single permission-checked search hit with explicit source provenance."""
+    """Single permission-checked search hit with explicit source and chunk provenance."""
 
     model_config = ConfigDict(extra="forbid")
 
@@ -77,6 +87,9 @@ class RetrievalHit(BaseModel):
     score: int
     origin: str | None = None
     validation_status: str | None = None
+    source_id: str | None = None
+    chunk_id: str | None = None
+    location_label: str | None = None
 
 
 def _tokenize(text: str) -> list[str]:
@@ -90,13 +103,23 @@ def _score_text(query_tokens: list[str], text: str) -> int:
     return sum(1 for tok in query_tokens if tok in doc_tokens)
 
 
+def _format_chunk_location(chunk: SourceChunk) -> str | None:
+    if chunk.page_number is not None:
+        return f"Page {chunk.page_number}"
+    if chunk.section_title:
+        return f"Section: {chunk.section_title}"
+    if chunk.row_range:
+        return f"CSV {chunk.row_range}"
+    return None
+
+
 def _is_source_retrieval_allowed(
     src: SourceRecordModel,
     doc: Document | None,
     ver: DocumentVersion | None,
 ) -> bool:
     """Allow non-document knowledge while blocking deleted, superseded, unclean, or tampered documents."""
-    if src.processing_status == "source_document_deleted":
+    if src.processing_status in _BLOCKED_SOURCE_PROCESSING_STATES:
         return False
     if doc is None:
         # Document-typed sources carrying an external_ref whose Document is missing/deleted fail closed.
@@ -142,7 +165,7 @@ def search_project_knowledge(
     limit: int = 12,
     include_private_user_ai: bool = False,
 ) -> list[RetrievalHit]:
-    """Search permitted project records without leaking private, quarantined, or cross-tenant data."""
+    """Search permitted project records without leaking private, quarantined, superseded, or cross-tenant data."""
     tokens = _tokenize(query)
     hits: list[RetrievalHit] = []
 
@@ -171,6 +194,18 @@ def search_project_knowledge(
         )
     ).all()
 
+    chunks_by_source: dict[str, list[SourceChunk]] = {}
+    all_chunks = db.scalars(
+        select(SourceChunk)
+        .where(
+            SourceChunk.organization_id == organization_id,
+            SourceChunk.project_id == project_id,
+        )
+        .order_by(SourceChunk.chunk_index.asc())
+    ).all()
+    for ch in all_chunks:
+        chunks_by_source.setdefault(ch.source_id, []).append(ch)
+
     blocked_source_ids: set[str] = set()
     seen_source_ids: set[str] = set()
     for src, doc, ver in source_rows:
@@ -180,24 +215,54 @@ def search_project_knowledge(
         if not _is_source_retrieval_allowed(src, doc, ver):
             blocked_source_ids.add(src.id)
             continue
-        score = _score_text(tokens, f"{src.title} {src.content}")
-        if score > 0:
-            hits.append(
-                RetrievalHit(
-                    record_type="source",
-                    record_id=src.id,
-                    title=src.title,
-                    snippet=src.content[:320],
-                    score=score,
-                    origin=src.origin,
+
+        src_chunks = [
+            ch
+            for ch in chunks_by_source.get(src.id, [])
+            if not src.chunker_version or ch.chunker_version == src.chunker_version
+        ]
+        if src_chunks:
+            best_chunk: SourceChunk | None = None
+            best_score = 0
+            for ch in src_chunks:
+                ch_score = _score_text(tokens, f"{src.title} {ch.section_title or ''} {ch.content}")
+                if ch_score > best_score:
+                    best_score = ch_score
+                    best_chunk = ch
+            if best_chunk is not None and best_score > 0:
+                hits.append(
+                    RetrievalHit(
+                        record_type="source",
+                        record_id=src.id,
+                        title=src.title,
+                        snippet=best_chunk.content[:320],
+                        score=best_score,
+                        origin=src.origin,
+                        source_id=src.id,
+                        chunk_id=best_chunk.id,
+                        location_label=_format_chunk_location(best_chunk),
+                    )
                 )
-            )
+        else:
+            score = _score_text(tokens, f"{src.title} {src.content}")
+            if score > 0:
+                hits.append(
+                    RetrievalHit(
+                        record_type="source",
+                        record_id=src.id,
+                        title=src.title,
+                        snippet=src.content[:320],
+                        score=score,
+                        origin=src.origin,
+                        source_id=src.id,
+                    )
+                )
 
     facts = db.scalars(
         select(KnowledgeFact).where(
             KnowledgeFact.organization_id == organization_id,
             KnowledgeFact.project_id == project_id,
-            KnowledgeFact.validation_status != "rejected",
+            ~KnowledgeFact.validation_status.in_(("rejected", "superseded")),
         )
     ).all()
     for fact in facts:
@@ -215,6 +280,9 @@ def search_project_knowledge(
                     score=score + 1,
                     origin=fact.origin,
                     validation_status=fact.validation_status,
+                    source_id=next(iter(referenced_sources), None),
+                    chunk_id=fact.chunk_id,
+                    location_label=fact.location_label,
                 )
             )
 

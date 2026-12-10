@@ -29,11 +29,19 @@ from backend.app.models.handover import (
     HandoverItem,
     HandoverVersion,
 )
-from backend.app.models.knowledge import CorrectionRequest, KnowledgeFact, SourceRecordModel
+from backend.app.models.knowledge import (
+    CorrectionRequest,
+    Document,
+    DocumentVersion,
+    KnowledgeFact,
+    SourceChunk,
+    SourceRecordModel,
+)
 from backend.app.models.tenancy import ProjectMember, User
 from backend.app.repositories.tenant import get_scoped_or_404
 from backend.app.schemas.api import (
     AssistantAskRequest,
+    DerivedInterpretationCreate,
     HandoverAcknowledgeCreate,
     HandoverApprovalCreate,
     HandoverCreate,
@@ -42,6 +50,8 @@ from backend.app.schemas.api import (
     KnowledgeCorrectionCreate,
     KnowledgeCorrectionResolve,
     KnowledgeExtractRequest,
+    KnowledgeFactReviewRequest,
+    SourceChunkOut,
 )
 from backend.app.security.rbac import (
     PROJECT_ADMIN_ROLES,
@@ -63,9 +73,11 @@ from backend.app.services.handover_service import (
 )
 from backend.app.services.knowledge_service import (
     ask_project_assistant,
+    create_derived_interpretation,
     extract_claims_from_source,
     request_fact_correction,
     resolve_fact_correction,
+    review_knowledge_fact,
 )
 
 router = APIRouter(
@@ -101,10 +113,78 @@ def list_sources(
             "version": s.version,
             "origin": s.origin,
             "processing_status": s.processing_status,
+            "parser_name": s.parser_name,
+            "parser_version": s.parser_version,
+            "chunker_version": s.chunker_version,
+            "external_ref": s.external_ref,
             "content": s.content,
             "created_at": s.created_at,
         }
         for s in rows
+    ]
+
+
+@router.get("/sources/{source_id}/chunks", response_model=list[SourceChunkOut])
+def list_source_chunks(
+    organization_id: str,
+    project_id: str,
+    source_id: str,
+    limit: int = Query(default=100, ge=1, le=200),
+    offset: int = Query(default=0, ge=0),
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> list[SourceChunkOut]:
+    require_project_member(
+        db, organization_id, project_id, current_user, allowed_roles=PROJECT_STANDARD_ROLES
+    )
+    activate_tenant_context(db, organization_id)
+    src = get_scoped_or_404(
+        db, SourceRecordModel, source_id, organization_id, project_id, "Source not found."
+    )
+    if src.processing_status in {"source_document_deleted", "quarantined_infected", "quarantined_pending_scan"}:
+        raise ForbiddenError("Source chunks are unavailable because the source is deleted or quarantined.")
+    if src.external_ref and src.source_type in {"architecture_doc", "overview"}:
+        doc = db.scalar(
+            select(Document).where(
+                Document.organization_id == organization_id,
+                Document.project_id == project_id,
+                Document.id == src.external_ref,
+            )
+        )
+        if doc is None or doc.scan_status != "clean":
+            raise ForbiddenError("Source chunks are unavailable because the linked document is missing or unverified.")
+
+    chunks = db.scalars(
+        select(SourceChunk)
+        .where(
+            SourceChunk.organization_id == organization_id,
+            SourceChunk.project_id == project_id,
+            SourceChunk.source_id == src.id,
+        )
+        .order_by(SourceChunk.chunk_index.asc())
+        .limit(limit)
+        .offset(offset)
+    ).all()
+    return [
+        SourceChunkOut(
+            id=ch.id,
+            source_id=ch.source_id,
+            document_id=ch.document_id,
+            document_version_id=ch.document_version_id,
+            chunk_index=ch.chunk_index,
+            content=ch.content,
+            content_checksum=ch.content_checksum,
+            page_number=ch.page_number,
+            section_title=ch.section_title,
+            row_range=ch.row_range,
+            start_char=ch.start_char,
+            end_char=ch.end_char,
+            token_estimate=ch.token_estimate,
+            parser_version=ch.parser_version,
+            chunker_version=ch.chunker_version,
+            created_at=ch.created_at,
+        )
+        for ch in chunks
     ]
 
 
@@ -114,6 +194,9 @@ def list_knowledge_facts(
     project_id: str,
     validation_status: str | None = Query(default=None),
     claim_type: str | None = Query(default=None),
+    origin: str | None = Query(default=None),
+    limit: int = Query(default=100, ge=1, le=200),
+    offset: int = Query(default=0, ge=0),
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ) -> list[dict]:
@@ -129,7 +212,11 @@ def list_knowledge_facts(
         stmt = stmt.where(KnowledgeFact.validation_status == validation_status)
     if claim_type:
         stmt = stmt.where(KnowledgeFact.claim_type == claim_type)
-    facts = db.scalars(stmt.order_by(KnowledgeFact.created_at.desc())).all()
+    if origin:
+        stmt = stmt.where(KnowledgeFact.origin == origin)
+    facts = db.scalars(
+        stmt.order_by(KnowledgeFact.created_at.desc()).limit(limit).offset(offset)
+    ).all()
     return [
         {
             "id": f.id,
@@ -140,9 +227,17 @@ def list_knowledge_facts(
             "validation_status": f.validation_status,
             "review_status": f.review_status,
             "source_ids": json.loads(f.source_ids_json or "[]"),
+            "supporting_fact_ids": json.loads(f.supporting_fact_ids_json or "[]"),
             "supporting_text": f.supporting_text,
+            "derivation_description": f.derivation_description,
             "semantic_support_assessed": f.semantic_support_assessed,
             "superseded_by_id": f.superseded_by_id,
+            "chunk_id": f.chunk_id,
+            "location_label": f.location_label,
+            "confidence": f.confidence,
+            "contradicts_fact_ids": json.loads(f.contradicts_fact_ids_json or "[]"),
+            "model_id": f.model_id,
+            "prompt_version": f.prompt_version,
             "created_at": f.created_at,
         }
         for f in facts
@@ -196,6 +291,28 @@ def get_knowledge_fact_detail(
         )
         .order_by(CorrectionRequest.created_at.desc())
     ).all()
+    cited_chunk = None
+    if fact.chunk_id:
+        ch = db.scalar(
+            select(SourceChunk).where(
+                SourceChunk.organization_id == organization_id,
+                SourceChunk.project_id == project_id,
+                SourceChunk.id == fact.chunk_id,
+            )
+        )
+        if ch is not None:
+            cited_chunk = {
+                "id": ch.id,
+                "source_id": ch.source_id,
+                "chunk_index": ch.chunk_index,
+                "content": ch.content,
+                "page_number": ch.page_number,
+                "section_title": ch.section_title,
+                "row_range": ch.row_range,
+                "start_char": ch.start_char,
+                "end_char": ch.end_char,
+            }
+
     return {
         "id": fact.id,
         "record_kind": fact.record_kind,
@@ -205,9 +322,18 @@ def get_knowledge_fact_detail(
         "validation_status": fact.validation_status,
         "review_status": fact.review_status,
         "source_ids": source_ids,
+        "supporting_fact_ids": json.loads(fact.supporting_fact_ids_json or "[]"),
         "supporting_text": fact.supporting_text,
+        "derivation_description": fact.derivation_description,
         "semantic_support_assessed": fact.semantic_support_assessed,
         "superseded_by_id": fact.superseded_by_id,
+        "chunk_id": fact.chunk_id,
+        "location_label": fact.location_label,
+        "confidence": fact.confidence,
+        "contradicts_fact_ids": json.loads(fact.contradicts_fact_ids_json or "[]"),
+        "model_id": fact.model_id,
+        "prompt_version": fact.prompt_version,
+        "cited_chunk": cited_chunk,
         "created_at": fact.created_at,
         "sources": sources,
         "corrections": [
@@ -250,14 +376,88 @@ async def run_knowledge_extraction(
     return [
         {
             "id": f.id,
+            "claim_type": f.claim_type,
             "claim_text": f.claim_text,
             "origin": f.origin,
             "validation_status": f.validation_status,
+            "review_status": f.review_status,
             "source_ids": json.loads(f.source_ids_json or "[]"),
             "supporting_text": f.supporting_text,
+            "chunk_id": f.chunk_id,
+            "location_label": f.location_label,
+            "contradicts_fact_ids": json.loads(f.contradicts_fact_ids_json or "[]"),
         }
         for f in facts
     ]
+
+
+@router.post("/knowledge/facts/{fact_id}/review")
+def review_fact_endpoint(
+    organization_id: str,
+    project_id: str,
+    fact_id: str,
+    payload: KnowledgeFactReviewRequest,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> dict:
+    allowed = PROJECT_ADMIN_ROLES if payload.action == "supersede" else PROJECT_WRITE_ROLES
+    require_project_member(db, organization_id, project_id, current_user, allowed_roles=allowed)
+    activate_tenant_context(db, organization_id)
+    updated = review_knowledge_fact(
+        db=db,
+        organization_id=organization_id,
+        project_id=project_id,
+        fact_id=fact_id,
+        reviewer_user_id=current_user.id,
+        action=payload.action,
+        notes=payload.notes,
+        related_fact_id=payload.related_fact_id,
+        replacement_claim_text=payload.replacement_claim_text,
+    )
+    return {
+        "id": updated.id,
+        "validation_status": updated.validation_status,
+        "review_status": updated.review_status,
+        "semantic_support_assessed": updated.semantic_support_assessed,
+        "superseded_by_id": updated.superseded_by_id,
+        "contradicts_fact_ids": json.loads(updated.contradicts_fact_ids_json or "[]"),
+    }
+
+
+@router.post("/knowledge/interpretations", status_code=201)
+def create_derived_interpretation_endpoint(
+    organization_id: str,
+    project_id: str,
+    payload: DerivedInterpretationCreate,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> dict:
+    require_project_member(
+        db, organization_id, project_id, current_user, allowed_roles=PROJECT_WRITE_ROLES
+    )
+    activate_tenant_context(db, organization_id)
+    fact = create_derived_interpretation(
+        db=db,
+        organization_id=organization_id,
+        project_id=project_id,
+        actor_user_id=current_user.id,
+        claim_text=payload.claim,
+        claim_type=payload.claim_type,
+        supporting_fact_ids=payload.supporting_fact_ids,
+        supporting_source_ids=payload.supporting_source_ids,
+        derivation_description=payload.derivation_description,
+    )
+    return {
+        "id": fact.id,
+        "record_kind": fact.record_kind,
+        "claim_type": fact.claim_type,
+        "claim_text": fact.claim_text,
+        "origin": fact.origin,
+        "validation_status": fact.validation_status,
+        "supporting_fact_ids": json.loads(fact.supporting_fact_ids_json or "[]"),
+        "source_ids": json.loads(fact.source_ids_json or "[]"),
+        "semantic_support_assessed": fact.semantic_support_assessed,
+    }
 
 
 @router.get("/knowledge/search")

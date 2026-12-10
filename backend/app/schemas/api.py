@@ -7,7 +7,7 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
-from backend.app.ai.schemas import TaskDisposition, TaskStatus
+from backend.app.ai.schemas import ClaimType, TaskDisposition, TaskStatus
 
 
 class DevLoginRequest(BaseModel):
@@ -203,8 +203,75 @@ class DocumentOut(BaseModel):
     file_size: int
     checksum: str
     processing_status: str
+    parse_status: str = "pending"
+    extraction_status: str = "pending"
+    parser_name: str | None = None
+    parser_version: str | None = None
+    chunk_count: int = 0
+    ingestion_error: str | None = None
     scan_status: str = "clean"
     scan_engine: str | None = None
+    latest_job_id: str | None = None
+    created_at: datetime
+
+
+class DocumentVersionOut(BaseModel):
+    id: str
+    version_number: int
+    checksum: str
+    file_size: int
+    parse_status: str = "pending"
+    extraction_status: str = "pending"
+    parser_name: str | None = None
+    parser_version: str | None = None
+    chunker_version: str | None = None
+    page_count: int | None = None
+    chunk_count: int = 0
+    ingestion_error: str | None = None
+    scan_status: str = "clean"
+    scan_engine: str | None = None
+    created_at: datetime
+
+
+class SourceChunkOut(BaseModel):
+    id: str
+    source_id: str
+    document_id: str | None = None
+    document_version_id: str | None = None
+    chunk_index: int
+    content: str
+    content_checksum: str
+    page_number: int | None = None
+    section_title: str | None = None
+    row_range: str | None = None
+    start_char: int
+    end_char: int
+    token_estimate: int
+    parser_version: str
+    chunker_version: str
+    created_at: datetime
+
+
+class DocumentReprocessRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    auto_extract: bool = True
+    force: bool = False
+    run_async: bool = False
+
+
+class BackgroundJobOut(BaseModel):
+    id: str
+    organization_id: str
+    project_id: str | None = None
+    job_type: str
+    status: str
+    attempt_count: int
+    max_attempts: int
+    idempotency_key: str | None = None
+    error_category: str | None = None
+    safe_error_message: str | None = None
+    started_at: datetime | None = None
+    completed_at: datetime | None = None
     created_at: datetime
 
 
@@ -299,6 +366,23 @@ class KnowledgeCorrectionResolve(BaseModel):
     model_config = ConfigDict(extra="forbid")
     action: Literal["accept", "reject", "mark_unresolved"]
     resolution_notes: str = Field(default="", max_length=2000)
+
+
+class KnowledgeFactReviewRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    action: Literal["confirm_human_reviewed", "mark_contradicted", "mark_unresolved", "supersede"]
+    notes: str = Field(default="", max_length=2000)
+    related_fact_id: str | None = Field(default=None, max_length=36)
+    replacement_claim_text: str | None = Field(default=None, max_length=4000)
+
+
+class DerivedInterpretationCreate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    claim: str = Field(..., min_length=1, max_length=4000)
+    claim_type: ClaimType = ClaimType.RISK
+    supporting_fact_ids: list[str] = Field(..., min_length=1, max_length=50)
+    supporting_source_ids: list[str] = Field(..., min_length=1, max_length=50)
+    derivation_description: str = Field(..., min_length=1, max_length=4000)
 
 
 class AssistantAskRequest(BaseModel):

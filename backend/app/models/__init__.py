@@ -25,6 +25,7 @@ from backend.app.models.knowledge import (
     KnowledgeFact,
     MemberKnowledgeCard,
     OpenQuestion,
+    SourceChunk,
     SourceRecordModel,
     TechnicalDecision,
 )
@@ -70,6 +71,7 @@ __all__ = [
     "OrganizationMember",
     "Project",
     "ProjectMember",
+    "SourceChunk",
     "SourceRecordModel",
     "Task",
     "TaskDependency",

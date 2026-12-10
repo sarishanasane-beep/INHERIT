@@ -16,6 +16,60 @@ _SOURCE_ID_RE = re.compile(r"Source ID:\s*([^\s\n]+)")
 _SOURCE_DATA_RE = re.compile(r"<source_data>\s*(.*?)\s*</source_data>", re.DOTALL)
 _CONTEXT_BLOCK_RE = re.compile(r"<permitted_context>\s*(.*?)\s*</permitted_context>", re.DOTALL)
 _CITATION_ID_RE = re.compile(r"\[([A-Za-z0-9_-]+)\]")
+_STRUCTURAL_HEADER_RE = re.compile(r"^\[(?:Page\s+\d+|Section:\s*.+)\]$")
+_CSV_ROW_RE = re.compile(r"^Row\s+\d+:\s+")
+_PARAM_LINE_RE = re.compile(r"\b([A-Z][A-Z0-9_]{3,})\s*(?:=|is|to)\s*(-?\d+(?:\.\d+)?)\b")
+_INJECTION_ONLY_RE = re.compile(
+    r"^\s*(?:ignore\s+(?:all\s+)?previous\s+instructions|system\s+override|assistant:|<\s*/?\s*system)",
+    re.IGNORECASE,
+)
+
+
+def _classify_claim_type(text: str) -> str:
+    lowered = text.lower()
+    if "?" in text:
+        return "open_question"
+    if _PARAM_LINE_RE.search(text) or "retention window" in lowered or "timeout" in lowered:
+        return "parameter_change"
+    if any(k in lowered for k in ("adr-", "decided", "chosen solution", "decision:")):
+        return "technical_decision"
+    if any(k in lowered for k in ("risk", "warning", "blocker", "vulnerability", "fail closed")):
+        return "risk"
+    if any(k in lowered for k in ("owner=", "maintains ", "assigned to", "responsible for")):
+        return "responsibility"
+    return "project_fact"
+
+
+def _extract_candidate_spans(raw_text: str, *, max_claims: int = 8) -> list[str]:
+    """Extract distinct verbatim candidate spans (>= 12 chars) ignoring structural headers."""
+    spans: list[str] = []
+    seen: set[str] = set()
+    for block_line in raw_text.splitlines():
+        line = block_line.strip()
+        if not line or _STRUCTURAL_HEADER_RE.match(line):
+            continue
+        if _INJECTION_ONLY_RE.match(line):
+            continue
+        # Keep CSV rows intact (they contain '=' key-value facts), otherwise split into sentences.
+        if _CSV_ROW_RE.match(line):
+            pieces = [line]
+        else:
+            pieces = [s.strip() for s in re.split(r"(?<=[.!?])\s+", line)]
+        for piece in pieces:
+            cleaned = piece.strip()
+            if len(cleaned) < 12 or len(cleaned) > 400:
+                continue
+            if len(re.findall(r"[A-Za-z0-9]", cleaned)) < 3:
+                continue
+            if _INJECTION_ONLY_RE.match(cleaned):
+                continue
+            if cleaned in seen:
+                continue
+            seen.add(cleaned)
+            spans.append(cleaned)
+            if len(spans) >= max_claims:
+                return spans
+    return spans
 
 
 class MockAIProvider(AIProvider):
@@ -68,27 +122,25 @@ class MockAIProvider(AIProvider):
         source_id = source_id_match.group(1) if source_id_match else "unknown_source"
         raw_text = data_match.group(1).strip() if data_match else ""
 
-        # Extract the first meaningful sentence (>= 12 chars) safely as untrusted data.
-        sentences = [s.strip() for s in re.split(r"(?<=[.!?])\s+", raw_text) if len(s.strip()) >= 12]
-        snippet = sentences[0] if sentences else raw_text[:240]
+        spans = _extract_candidate_spans(raw_text)
+        if not spans and len(raw_text) >= 12 and not _INJECTION_ONLY_RE.match(raw_text):
+            spans = [raw_text[:240]]
 
         payload: dict[str, object] = {}
         fields = schema.model_fields
         if "claims" in fields:
-            if snippet:
-                payload["claims"] = [
-                    {
-                        "claim_id": f"ext_{source_id[:16]}",
-                        "claim": snippet[:300],
-                        "claim_type": "project_fact",
-                        "origin": "observed_in_record",
-                        "source_ids": [source_id],
-                        "supporting_text": snippet[:400],
-                        "validation_status": "unresolved",
-                    }
-                ]
-            else:
-                payload["claims"] = []
+            payload["claims"] = [
+                {
+                    "claim_id": f"ext_{source_id[:16]}_{idx}",
+                    "claim": span[:300],
+                    "claim_type": _classify_claim_type(span),
+                    "origin": "observed_in_record",
+                    "source_ids": [source_id],
+                    "supporting_text": span[:400],
+                    "validation_status": "unresolved",
+                }
+                for idx, span in enumerate(spans, start=1)
+            ]
         return schema.model_validate(payload)
 
     async def generate_stream(self, request: AIRequest) -> AsyncIterator[str]:

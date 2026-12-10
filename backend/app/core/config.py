@@ -63,6 +63,10 @@ class Settings(BaseSettings):
 
     # Background worker polling interval (tune higher on cross-region managed DBs)
     worker_poll_interval_seconds: float = Field(default=2.0, ge=0.1, le=300.0)
+    auto_dispatch_ingestion_in_api: bool = True
+    max_parse_pages: int = Field(default=200, ge=1, le=2000)
+    max_extracted_chars: int = Field(default=500_000, ge=1000, le=2_000_000)
+    parse_timeout_seconds: float = Field(default=15.0, gt=0.0, le=120.0)
 
     ai_provider_mode: Literal["mock", "dev_bharatcode"] = "mock"
     allow_dev_ai_provider: bool = False

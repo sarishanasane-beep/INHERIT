@@ -16,3 +16,21 @@ Evaluated via `test_knowledge_retrieval_benchmark_and_abstention`, `test_full_mv
 | Seeded Phase 0 fixture (10 sources, 6 claims, 1 derived, 4 negative probes) | 4 valid, 2 contradicted, 1 derived, 4/4 negative blocked | **100% matched (`phase0_spike.py` exit 0)** |
 
 **Embedding Decision:** Keyword/word-boundary retrieval (with stopword filtering fixed during hardening) achieved 100% precision and abstention on the synthetic benchmark. Per ADR-002, vector embeddings (`pgvector`) remain deferred until real-team beta queries demonstrate semantic recall gaps.
+
+## 3. Prompt 13 — 12-Category Deterministic Known-Answer Benchmark
+Executed via `backend/app/ai/evaluation.py::run_known_answer_benchmark` and `backend/tests/test_knowledge_benchmark.py` (`total_cases=12`, `passed_cases=12`, `semantic_support_proven=False`):
+
+| # | Category | Measured | Verification Notes |
+|---|---|---|---|
+| 1 | `directly_supported_facts` | 1 / 1 | Verbatim span matched in project source (`semantic_support_assessed=False`). |
+| 2 | `missing_evidence` | 1 / 1 | Empty `source_ids` and `supporting_text` stay `unresolved`. |
+| 3 | `contradictory_statements` | 1 / 1 | Both conflicting sides preserved without auto-resolution. |
+| 4 | `superseded_information` | 1 / 1 | `superseded` facts excluded from default keyword retrieval. |
+| 5 | `duplicate_information` | 1 / 1 | Re-running extraction skips already persisted claims. |
+| 6 | `ambiguous_short_span` | 1 / 1 | Under-12-char quotation stays `unresolved`. |
+| 7 | `incorrect_source_ids` | 1 / 1 | Missing source ID rejected. |
+| 8 | `incorrect_supporting_spans` | 1 / 1 | Non-verbatim quote rejected/unresolved. |
+| 9 | `cross_project_source_reference` | 1 / 1 | Cross-project citation strictly rejected. |
+| 10 | `prompt_injection_and_interpretation_boundary` | 1 / 1 | Embedded injection ignored; `DerivedClaim` remains `ai_generated_interpretation` / `unresolved`. |
+| 11 | `unanswerable_abstention` | 1 / 1 | Assistant returns 0 citations and explicit `"Insufficient evidence"` message. |
+| 12 | `malformed_provider_response` | 1 / 1 | Malformed provider response raises safe fail-closed error. |

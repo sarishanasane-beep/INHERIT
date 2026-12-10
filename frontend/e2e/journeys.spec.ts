@@ -358,4 +358,54 @@ test.describe("INHERIT Core Continuity Journeys (A-F)", () => {
     await navBtn(page, /^onboarding$/i).click();
     await expect(page.getByText(/handover receipt status: acknowledged/i)).toBeVisible();
   });
+
+  test("Journey G: Multi-format ingestion, chunk inspector, duplicate rejection & Knowledge human review persistence", async ({
+    page,
+    request,
+  }) => {
+    const suffix = uid("jg");
+    const ws = await seedIsolatedWorkspace(request, suffix);
+
+    await signInUi(page, ws.leadEmail, `Lead ${suffix}`);
+    await navBtn(page, /^documents$/i).click();
+
+    const csvPayload = Buffer.from("service,owner,sla_seconds\nIngestionWorker,Priya,15\n", "utf-8");
+
+    // 1. Upload structured CSV with auto_extract enabled (default checked)
+    await page.getByPlaceholder(/document title \(optional\)/i).fill(`Service Matrix ${suffix}`);
+    await page.getByLabel(/document file/i).setInputFiles({
+      name: `matrix-${suffix}.csv`,
+      mimeType: "text/csv",
+      buffer: csvPayload,
+    });
+    await page.getByRole("button", { name: /^upload document$/i }).click();
+    await expect(page.getByRole("status")).toContainText(/parsed \(1 chunks\)/i);
+
+    // 2. Inspect chunks -> proves row-range provenance persisted
+    await page.getByRole("button", { name: /^inspect chunks$/i }).first().click();
+    await expect(page.getByText(/Chunk #1/i)).toBeVisible();
+    await expect(page.getByText(/rows 1-1/i)).toBeVisible();
+    await expect(page.getByText(/IngestionWorker/i)).toBeVisible();
+
+    // 3. Re-uploading identical bytes fails closed with duplicate rejection alert (HTTP 409)
+    await page.getByLabel(/document file/i).setInputFiles({
+      name: `matrix-dup-${suffix}.csv`,
+      mimeType: "text/csv",
+      buffer: csvPayload,
+    });
+    await page.getByRole("button", { name: /^upload document$/i }).click();
+    await expect(page.getByRole("alert")).toContainText(/duplicate upload rejected/i);
+
+    // 4. Switch to Knowledge tab -> inspect exact span match & confirm human review -> persists across reload
+    await navBtn(page, /^knowledge$/i).click();
+    await page.getByRole("button", { name: /^inspect evidence$/i }).first().click();
+    await expect(page.getByText(/Exact span match at char/i)).toBeVisible();
+    await page.getByRole("button", { name: /^confirm human review$/i }).click();
+    await expect(page.getByRole("status")).toContainText(/review status updated/i);
+    await expect(page.getByText(/human reviewed/i).first()).toBeVisible();
+
+    await page.reload();
+    await navBtn(page, /^knowledge$/i).click();
+    await expect(page.getByText(/human reviewed/i).first()).toBeVisible();
+  });
 });

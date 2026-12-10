@@ -5,10 +5,11 @@ from __future__ import annotations
 import json
 
 import anyio
-from fastapi import APIRouter, Depends, File, Form, Query, Response, UploadFile
+from fastapi import APIRouter, BackgroundTasks, Depends, File, Form, Query, Request, Response, UploadFile
 from sqlalchemy import case, func, select
 from sqlalchemy.orm import Session
 
+from backend.app.ai.providers.factory import build_ai_provider
 from backend.app.api.deps import (
     TransactionalAPIRoute,
     activate_tenant_context,
@@ -18,6 +19,7 @@ from backend.app.api.deps import (
 )
 from backend.app.core.config import Settings
 from backend.app.core.errors import ConflictError, ForbiddenError, NotFoundError
+from backend.app.db.base import utc_now
 from backend.app.integrations.github_public import fetch_public_github_metadata
 from backend.app.integrations.storage import build_object_storage
 from backend.app.models.collaboration import (
@@ -31,14 +33,16 @@ from backend.app.models.knowledge import (
     CodeComponent,
     CodeRelationship,
     Document,
+    DocumentVersion,
     OpenQuestion,
     SourceRecordModel,
     TechnicalDecision,
 )
-from backend.app.models.operations import IntegrationConnection
+from backend.app.models.operations import BackgroundJob, IntegrationConnection
 from backend.app.models.tenancy import OrganizationMember, Project, User
 from backend.app.repositories.tenant import get_scoped_or_404
 from backend.app.schemas.api import (
+    BackgroundJobOut,
     CodeComponentCreate,
     CodeComponentUpdate,
     CodeRelationshipCreate,
@@ -48,6 +52,8 @@ from backend.app.schemas.api import (
     DecisionOut,
     DecisionUpdate,
     DocumentOut,
+    DocumentReprocessRequest,
+    DocumentVersionOut,
     MessageCreate,
     MessageOut,
     PublicGitHubConnectRequest,
@@ -55,6 +61,7 @@ from backend.app.schemas.api import (
     QuestionOut,
     QuestionUpdate,
     SignedDownloadOut,
+    SourceChunkOut,
     TaskCreate,
     TaskDependencyCreate,
     TaskHistoryOut,
@@ -79,8 +86,17 @@ from backend.app.services.document_service import (
     delete_project_document,
     download_project_document,
     generate_document_download_url,
+    ingest_stored_document_version,
+    list_document_chunks,
     list_document_versions,
     upload_project_document,
+)
+from backend.app.services.knowledge_service import extract_claims_from_source
+from worker.runner import (
+    cancel_tenant_job,
+    enqueue_tenant_job,
+    process_single_job,
+    retry_tenant_job,
 )
 
 router = APIRouter(
@@ -615,15 +631,64 @@ def post_message(
     )
 
 
+def _document_to_out(d: Document, latest_job_id: str | None = None) -> DocumentOut:
+    return DocumentOut(
+        id=d.id,
+        organization_id=d.organization_id,
+        project_id=d.project_id,
+        title=d.title,
+        description=d.description,
+        document_type=d.document_type,
+        current_version=d.current_version,
+        mime_type=d.mime_type,
+        file_size=d.file_size,
+        checksum=d.checksum,
+        processing_status=d.processing_status,
+        parse_status=d.parse_status,
+        extraction_status=d.extraction_status,
+        parser_name=d.parser_name,
+        parser_version=d.parser_version,
+        chunk_count=d.chunk_count,
+        ingestion_error=d.ingestion_error,
+        scan_status=d.scan_status,
+        scan_engine=d.scan_engine,
+        latest_job_id=latest_job_id,
+        created_at=d.created_at,
+    )
+
+
+def _job_to_out(j: BackgroundJob) -> BackgroundJobOut:
+    return BackgroundJobOut(
+        id=j.id,
+        organization_id=j.organization_id,
+        project_id=j.project_id,
+        job_type=j.job_type,
+        status=j.status,
+        attempt_count=j.attempt_count,
+        max_attempts=j.max_attempts,
+        idempotency_key=j.idempotency_key,
+        error_category=j.error_category,
+        safe_error_message=j.safe_error_message,
+        started_at=j.started_at,
+        completed_at=j.completed_at,
+        created_at=j.created_at,
+    )
+
+
 @router.post("/documents", response_model=DocumentOut, status_code=201)
 async def upload_document(
     organization_id: str,
     project_id: str,
+    request: Request,
+    background_tasks: BackgroundTasks,
     file: UploadFile = File(...),
     title: str | None = Form(default=None),
     description: str = Form(default=""),
     document_type: str = Form(default="technical_doc"),
     existing_document_id: str | None = Form(default=None),
+    allow_duplicate: bool = Form(default=False),
+    auto_extract: bool = Form(default=False),
+    run_async: bool = Form(default=False),
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
     settings: Settings = Depends(get_app_settings),
@@ -648,7 +713,7 @@ async def upload_document(
     # Run blocking ClamAV semaphore/socket scan off the asyncio event loop.
     scan_result = await anyio.to_thread.run_sync(run_malware_scan, scanner, raw_bytes, ext)
     storage = build_object_storage(settings)
-    doc, _, _ = upload_project_document(
+    doc, version, source = upload_project_document(
         db=db,
         storage=storage,
         organization_id=organization_id,
@@ -664,23 +729,60 @@ async def upload_document(
         max_bytes=settings.max_upload_bytes,
         pre_scanned_result=scan_result,
         pre_scanned_checksum=pre_checksum,
+        allow_duplicate=allow_duplicate,
+        run_async=run_async,
     )
-    return DocumentOut(
-        id=doc.id,
-        organization_id=doc.organization_id,
-        project_id=doc.project_id,
-        title=doc.title,
-        description=doc.description,
-        document_type=doc.document_type,
-        current_version=doc.current_version,
-        mime_type=doc.mime_type,
-        file_size=doc.file_size,
-        checksum=doc.checksum,
-        processing_status=doc.processing_status,
-        scan_status=doc.scan_status,
-        scan_engine=doc.scan_engine,
-        created_at=doc.created_at,
+    job = enqueue_tenant_job(
+        db,
+        organization_id,
+        "ingest_document_version",
+        {
+            "actor_user_id": current_user.id,
+            "document_id": doc.id,
+            "version_number": version.version_number,
+            "auto_extract": auto_extract,
+            "force_reprocess": False,
+        },
+        project_id=project_id,
+        idempotency_key=f"ingest:{doc.id}:v{version.version_number}:{version.checksum}",
     )
+    if run_async:
+        if auto_extract:
+            doc.extraction_status = "queued"
+            version.extraction_status = "queued"
+        if (
+            settings.inherit_env not in {"staging", "production"}
+            and settings.auto_dispatch_ingestion_in_api
+        ):
+            background_tasks.add_task(
+                process_single_job,
+                request.app.state.session_factory,
+                job.id,
+                organization_id,
+                settings=settings,
+            )
+    else:
+        job.attempt_count = 1
+        job.started_at = utc_now()
+        if doc.parse_status == "failed":
+            job.status = "failed"
+            job.error_category = "DocumentParseError"
+            job.safe_error_message = doc.ingestion_error or "Document parsing failed."
+            job.completed_at = utc_now()
+        else:
+            if auto_extract and doc.parse_status == "parsed" and source is not None:
+                await extract_claims_from_source(
+                    db=db,
+                    provider=build_ai_provider(settings),
+                    organization_id=organization_id,
+                    project_id=project_id,
+                    source_id=source.id,
+                    actor_user_id=current_user.id,
+                )
+            job.status = "succeeded"
+            job.completed_at = utc_now()
+
+    return _document_to_out(doc, latest_job_id=job.id)
 
 
 @router.get("/documents", response_model=list[DocumentOut])
@@ -700,52 +802,283 @@ def list_documents(
         .where(Document.organization_id == organization_id, Document.project_id == project_id)
         .order_by(Document.created_at.desc())
     ).all()
-    return [
-        DocumentOut(
-            id=d.id,
-            organization_id=d.organization_id,
-            project_id=d.project_id,
-            title=d.title,
-            description=d.description,
-            document_type=d.document_type,
-            current_version=d.current_version,
-            mime_type=d.mime_type,
-            file_size=d.file_size,
-            checksum=d.checksum,
-            processing_status=d.processing_status,
-            scan_status=d.scan_status,
-            scan_engine=d.scan_engine,
-            created_at=d.created_at,
-        )
-        for d in docs
-    ]
+    return [_document_to_out(d) for d in docs]
 
 
-@router.get("/documents/{document_id}/versions")
+@router.get("/documents/{document_id}/versions", response_model=list[DocumentVersionOut])
 def get_document_versions(
     organization_id: str,
     project_id: str,
     document_id: str,
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
-) -> list[dict]:
+) -> list[DocumentVersionOut]:
     require_project_member(
         db, organization_id, project_id, current_user, allowed_roles=PROJECT_STANDARD_ROLES
     )
     activate_tenant_context(db, organization_id)
     versions = list_document_versions(db, organization_id, project_id, document_id)
     return [
-        {
-            "id": v.id,
-            "version_number": v.version_number,
-            "checksum": v.checksum,
-            "file_size": v.file_size,
-            "scan_status": v.scan_status,
-            "scan_engine": v.scan_engine,
-            "created_at": v.created_at,
-        }
+        DocumentVersionOut(
+            id=v.id,
+            version_number=v.version_number,
+            checksum=v.checksum,
+            file_size=v.file_size,
+            parse_status=v.parse_status,
+            extraction_status=v.extraction_status,
+            parser_name=v.parser_name,
+            parser_version=v.parser_version,
+            chunker_version=v.chunker_version,
+            page_count=v.page_count,
+            chunk_count=v.chunk_count,
+            ingestion_error=v.ingestion_error,
+            scan_status=v.scan_status,
+            scan_engine=v.scan_engine,
+            created_at=v.created_at,
+        )
         for v in versions
     ]
+
+
+@router.get("/documents/{document_id}/chunks", response_model=list[SourceChunkOut])
+def get_document_chunks(
+    organization_id: str,
+    project_id: str,
+    document_id: str,
+    version_number: int | None = Query(default=None, ge=1),
+    limit: int = Query(default=100, ge=1, le=200),
+    offset: int = Query(default=0, ge=0),
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> list[SourceChunkOut]:
+    require_project_member(
+        db, organization_id, project_id, current_user, allowed_roles=PROJECT_STANDARD_ROLES
+    )
+    activate_tenant_context(db, organization_id)
+    _, _, chunks = list_document_chunks(
+        db,
+        organization_id,
+        project_id,
+        document_id,
+        version_number=version_number,
+        limit=limit,
+        offset=offset,
+    )
+    return [
+        SourceChunkOut(
+            id=ch.id,
+            source_id=ch.source_id,
+            document_id=ch.document_id,
+            document_version_id=ch.document_version_id,
+            chunk_index=ch.chunk_index,
+            content=ch.content,
+            content_checksum=ch.content_checksum,
+            page_number=ch.page_number,
+            section_title=ch.section_title,
+            row_range=ch.row_range,
+            start_char=ch.start_char,
+            end_char=ch.end_char,
+            token_estimate=ch.token_estimate,
+            parser_version=ch.parser_version,
+            chunker_version=ch.chunker_version,
+            created_at=ch.created_at,
+        )
+        for ch in chunks
+    ]
+
+
+@router.post("/documents/{document_id}/reprocess", response_model=DocumentOut)
+async def reprocess_document(
+    organization_id: str,
+    project_id: str,
+    document_id: str,
+    request: Request,
+    background_tasks: BackgroundTasks,
+    payload: DocumentReprocessRequest | None = None,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+    settings: Settings = Depends(get_app_settings),
+) -> DocumentOut:
+    require_project_member(
+        db, organization_id, project_id, current_user, allowed_roles=PROJECT_WRITE_ROLES
+    )
+    activate_tenant_context(db, organization_id)
+    req_body = payload or DocumentReprocessRequest()
+    doc = get_scoped_or_404(
+        db, Document, document_id, organization_id, project_id, "Document not found."
+    )
+    version = db.scalar(
+        select(DocumentVersion).where(
+            DocumentVersion.organization_id == organization_id,
+            DocumentVersion.project_id == project_id,
+            DocumentVersion.document_id == doc.id,
+            DocumentVersion.version_number == doc.current_version,
+        )
+    )
+    if version is None:
+        raise NotFoundError("Current document version not found.")
+
+    idem_suffix = f"reprocess:{utc_now().isoformat()}" if req_body.force else f"v{version.version_number}:{version.checksum}:ext{int(req_body.auto_extract)}"
+    job = enqueue_tenant_job(
+        db,
+        organization_id,
+        "ingest_document_version",
+        {
+            "actor_user_id": current_user.id,
+            "document_id": doc.id,
+            "version_number": version.version_number,
+            "auto_extract": req_body.auto_extract,
+            "force_reprocess": req_body.force,
+        },
+        project_id=project_id,
+        idempotency_key=f"ingest:{doc.id}:{idem_suffix}"[:128],
+    )
+    if req_body.run_async:
+        doc.processing_status = "queued_for_ingestion"
+        if req_body.auto_extract:
+            doc.extraction_status = "queued"
+            version.extraction_status = "queued"
+        if (
+            settings.inherit_env not in {"staging", "production"}
+            and settings.auto_dispatch_ingestion_in_api
+        ):
+            background_tasks.add_task(
+                process_single_job,
+                request.app.state.session_factory,
+                job.id,
+                organization_id,
+                settings=settings,
+            )
+    else:
+        storage = build_object_storage(settings)
+        _, version, source, _ = ingest_stored_document_version(
+            db,
+            storage,
+            organization_id,
+            project_id,
+            doc.id,
+            version.version_number,
+            actor_user_id=current_user.id,
+            force_reprocess=req_body.force,
+        )
+        job.attempt_count = max(job.attempt_count, 1)
+        job.started_at = job.started_at or utc_now()
+        if version.parse_status == "failed":
+            job.status = "failed"
+            job.error_category = "DocumentParseError"
+            job.safe_error_message = version.ingestion_error or "Document parsing failed."
+        else:
+            if req_body.auto_extract and version.parse_status == "parsed":
+                await extract_claims_from_source(
+                    db=db,
+                    provider=build_ai_provider(settings),
+                    organization_id=organization_id,
+                    project_id=project_id,
+                    source_id=source.id,
+                    actor_user_id=current_user.id,
+                )
+            job.status = "succeeded"
+        job.completed_at = utc_now()
+
+    return _document_to_out(doc, latest_job_id=job.id)
+
+
+@router.get("/jobs", response_model=list[BackgroundJobOut])
+def list_project_jobs(
+    organization_id: str,
+    project_id: str,
+    status_filter: str | None = Query(default=None),
+    limit: int = Query(default=50, ge=1, le=200),
+    offset: int = Query(default=0, ge=0),
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> list[BackgroundJobOut]:
+    require_project_member(
+        db, organization_id, project_id, current_user, allowed_roles=PROJECT_STANDARD_ROLES
+    )
+    activate_tenant_context(db, organization_id)
+    stmt = select(BackgroundJob).where(
+        BackgroundJob.organization_id == organization_id,
+        BackgroundJob.project_id == project_id,
+    )
+    if status_filter:
+        stmt = stmt.where(BackgroundJob.status == status_filter)
+    jobs = db.scalars(stmt.order_by(BackgroundJob.created_at.desc()).limit(limit).offset(offset)).all()
+    return [_job_to_out(j) for j in jobs]
+
+
+@router.post("/jobs/{job_id}/retry", response_model=BackgroundJobOut)
+def retry_project_job(
+    organization_id: str,
+    project_id: str,
+    job_id: str,
+    request: Request,
+    background_tasks: BackgroundTasks,
+    run_immediately: bool = Query(default=False),
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+    settings: Settings = Depends(get_app_settings),
+) -> BackgroundJobOut:
+    require_project_member(
+        db, organization_id, project_id, current_user, allowed_roles=PROJECT_WRITE_ROLES
+    )
+    activate_tenant_context(db, organization_id)
+    existing = db.scalar(
+        select(BackgroundJob).where(
+            BackgroundJob.id == job_id,
+            BackgroundJob.organization_id == organization_id,
+            BackgroundJob.project_id == project_id,
+        )
+    )
+    if existing is None:
+        raise NotFoundError("Background job not found.")
+    if existing.status not in {"failed", "cancelled"}:
+        raise ConflictError(f"Only failed or cancelled jobs can be retried (current='{existing.status}').")
+    retried = retry_tenant_job(db, organization_id, existing.id)
+    assert retried is not None
+    if (
+        run_immediately
+        or (
+            settings.inherit_env not in {"staging", "production"}
+            and settings.auto_dispatch_ingestion_in_api
+        )
+    ):
+        background_tasks.add_task(
+            process_single_job,
+            request.app.state.session_factory,
+            retried.id,
+            organization_id,
+            settings=settings,
+        )
+    return _job_to_out(retried)
+
+
+@router.post("/jobs/{job_id}/cancel", response_model=BackgroundJobOut)
+def cancel_project_job_endpoint(
+    organization_id: str,
+    project_id: str,
+    job_id: str,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> BackgroundJobOut:
+    require_project_member(
+        db, organization_id, project_id, current_user, allowed_roles=PROJECT_WRITE_ROLES
+    )
+    activate_tenant_context(db, organization_id)
+    existing = db.scalar(
+        select(BackgroundJob).where(
+            BackgroundJob.id == job_id,
+            BackgroundJob.organization_id == organization_id,
+            BackgroundJob.project_id == project_id,
+        )
+    )
+    if existing is None:
+        raise NotFoundError("Background job not found.")
+    if existing.status not in {"queued", "retry_scheduled"}:
+        raise ConflictError(f"Cannot cancel job with status '{existing.status}'.")
+    cancelled = cancel_tenant_job(db, organization_id, existing.id)
+    assert cancelled is not None
+    return _job_to_out(cancelled)
 
 
 @router.get("/documents/{document_id}/download-url", response_model=SignedDownloadOut)
