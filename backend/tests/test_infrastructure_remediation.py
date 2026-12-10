@@ -1068,6 +1068,7 @@ def test_concurrent_workers_cannot_double_execute_and_clamav_update_signals(
     """Prove 2 concurrent worker threads never double-execute 1 job, and exercise staging_clamav_update.sh."""
     from concurrent.futures import ThreadPoolExecutor
     import os
+    import signal
     import subprocess
     from backend.app.models.operations import BackgroundJob
 
@@ -1177,10 +1178,9 @@ def test_concurrent_workers_cannot_double_execute_and_clamav_update_signals(
     state_log = tmp_path / "docker_calls.log"
 
     docker_script = mock_bin / "docker"
-    docker_script.write_text(
-        """#!/usr/bin/env bash
+    docker_script_body = """#!/usr/bin/env bash
 set -euo pipefail
-echo "$*" >> "${MOCK_DOCKER_LOG}"
+echo "MOCK_DOCKER_CALL: $*" >> "${MOCK_DOCKER_LOG}"
 if [[ "${1:-}" == "inspect" ]]; then
   fmt="${2:-}"
   if [[ "${fmt}" == *"State.Health"* ]]; then
@@ -1204,8 +1204,18 @@ if [[ "${1:-}" == "compose" ]]; then
       ;;
     run)
       if [[ "$*" == *"--entrypoint freshclam"* ]]; then
+        if [[ -n "${MOCK_READY_FILE:-}" ]]; then
+          printf 'ready\\n' > "${MOCK_READY_FILE}"
+        fi
         if [[ "${MOCK_FRESHCLAM_SLEEP:-0}" != "0" ]]; then
-          sleep "${MOCK_FRESHCLAM_SLEEP}"
+          sleep "${MOCK_FRESHCLAM_SLEEP}" &
+          SPID=$!
+          if [[ -n "${MOCK_SLEEP_PID_FILE:-}" ]]; then
+            printf '%s\\n' "${SPID}" > "${MOCK_SLEEP_PID_FILE}"
+          fi
+          trap 'kill -TERM "${SPID}" 2>/dev/null || true; wait "${SPID}" 2>/dev/null || true; exit 143' TERM
+          trap 'kill -INT "${SPID}" 2>/dev/null || true; wait "${SPID}" 2>/dev/null || true; exit 130' INT
+          wait "${SPID}"
         fi
         exit "${MOCK_FRESHCLAM_EXIT:-0}"
       fi
@@ -1214,77 +1224,169 @@ if [[ "${1:-}" == "compose" ]]; then
   esac
 fi
 exit 0
-""",
-        encoding="utf-8",
-    )
+"""
+    docker_script.write_bytes(docker_script_body.replace("\r\n", "\n").encode("utf-8"))
+    docker_script.chmod(0o755)
+    assert os.access(docker_script, os.X_OK)
 
-    def _run_update(extra_env: dict[str, str], sigterm_after: float | None = None) -> tuple[int, str, str]:
+    def _assert_no_orphan_pid(pid_file: Path) -> None:
+        if not pid_file.is_file():
+            return
+        orphan_pid = int(pid_file.read_text(encoding="utf-8").strip())
+        probe = subprocess.run([bash_path, "-c", f"kill -0 {orphan_pid} 2>/dev/null"], check=False)
+        assert probe.returncode != 0, f"Orphan sleep process {orphan_pid} still alive!"
+
+    def _run_update(extra_env: dict[str, str]) -> tuple[int, str, str, Path]:
         state_log.write_text("", encoding="utf-8")
+        sleep_pid_file = tmp_path / "freshclam_sleep.pid"
+        sleep_pid_file.unlink(missing_ok=True)
         env = dict(os.environ)
-        env["PATH"] = f"{mock_bin.as_posix()}:{Path(bash_path).parent.as_posix()}:{env.get('PATH', '')}"
+        env["PATH"] = os.pathsep.join(
+            [str(mock_bin), str(Path(bash_path).parent), env.get("PATH", "")]
+        )
         env.update(
             {
                 "COMPOSE_FILE": compose_stub.as_posix(),
                 "ENV_FILE": env_stub.as_posix(),
                 "MOCK_DOCKER_LOG": state_log.as_posix(),
+                "MOCK_SLEEP_PID_FILE": sleep_pid_file.as_posix(),
                 "HEALTH_WAIT_ITERATIONS": "1",
+                "FRESHCLAM_KILL_AFTER_SECONDS": "1",
             }
         )
         env.update(extra_env)
         cmd = [bash_path, (REPO_ROOT / "scripts" / "staging_clamav_update.sh").as_posix()]
-        if sigterm_after is None:
-            proc = subprocess.run(cmd, env=env, capture_output=True, text=True, check=False)
-            return proc.returncode, proc.stdout + proc.stderr, state_log.read_text(encoding="utf-8")
-        wrapper = (
-            f'"{(REPO_ROOT / "scripts" / "staging_clamav_update.sh").as_posix()}" & '
-            f'TARGET_PID=$!; '
-            f'for _ in $(seq 1 30); do grep -q "entrypoint freshclam" "{state_log.as_posix()}" 2>/dev/null && break; sleep 0.1; done; '
-            f'kill -TERM "$TARGET_PID" 2>/dev/null || true; '
-            f'wait "$TARGET_PID"'
+        proc = subprocess.run(cmd, env=env, capture_output=True, text=True, check=False, timeout=15)
+        calls_log = state_log.read_text(encoding="utf-8")
+        assert "MOCK_DOCKER_CALL:" in calls_log, "Mock docker CLI was shadowed by system docker!"
+        return proc.returncode, proc.stdout + proc.stderr, calls_log, sleep_pid_file
+
+    def _run_update_with_signal(sig_name: str, extra_env: dict[str, str]) -> tuple[int, str, str, Path]:
+        state_log.write_text("", encoding="utf-8")
+        ready_file = tmp_path / "freshclam_ready.marker"
+        sleep_pid_file = tmp_path / "freshclam_sleep.pid"
+        ready_file.unlink(missing_ok=True)
+        sleep_pid_file.unlink(missing_ok=True)
+
+        env = dict(os.environ)
+        env["PATH"] = os.pathsep.join(
+            [str(mock_bin), str(Path(bash_path).parent), env.get("PATH", "")]
         )
-        proc = subprocess.run(
-            [bash_path, "-c", wrapper],
-            env=env,
-            capture_output=True,
-            text=True,
-            check=False,
-            timeout=15,
+        env.update(
+            {
+                "COMPOSE_FILE": compose_stub.as_posix(),
+                "ENV_FILE": env_stub.as_posix(),
+                "MOCK_DOCKER_LOG": state_log.as_posix(),
+                "MOCK_READY_FILE": ready_file.as_posix(),
+                "MOCK_SLEEP_PID_FILE": sleep_pid_file.as_posix(),
+                "HEALTH_WAIT_ITERATIONS": "1",
+                "FRESHCLAM_KILL_AFTER_SECONDS": "1",
+            }
         )
-        return proc.returncode, proc.stdout + proc.stderr, state_log.read_text(encoding="utf-8")
+        env.update(extra_env)
+        script_posix = (REPO_ROOT / "scripts" / "staging_clamav_update.sh").as_posix()
 
-    # (a) Stopped scanner stays stopped (never blindly started)
-    rc_a, out_a, calls_a = _run_update({"MOCK_WAS_RUNNING": "false", "MOCK_FRESHCLAM_EXIT": "0"})
-    assert rc_a == 0, out_a
-    assert "clamav_was_already_stopped" in out_a
-    assert " up -d clamav" not in calls_a
+        if os.name == "posix":
+            # Native POSIX (Ubuntu CI): spawn directly in a separate session so neither
+            # the parent test runner group is signaled nor bash '&' ignores SIGINT.
+            proc = subprocess.Popen(
+                [bash_path, script_posix],
+                env=env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+                start_new_session=True,
+            )
+            try:
+                deadline = time.monotonic() + 5.0
+                while time.monotonic() < deadline and not ready_file.is_file():
+                    if proc.poll() is not None:
+                        break
+                    time.sleep(0.05)
+                assert ready_file.is_file(), f"FreshClam readiness marker never created before {sig_name}!"
+                sig_num = signal.SIGINT if sig_name == "INT" else signal.SIGTERM
+                proc.send_signal(sig_num)
+                out, _ = proc.communicate(timeout=10)
+                rc = proc.returncode
+            except Exception:
+                proc.kill()
+                proc.communicate(timeout=5)
+                raise
+        else:
+            # Windows Git Bash POSIX SIGTERM wrapper (SIGINT on background '&' lacks console signal).
+            wrapper = (
+                f'"{bash_path}" "{script_posix}" & '
+                f'TARGET_PID=$!; '
+                f'for _ in $(seq 1 100); do test -f "{ready_file.as_posix()}" && break; sleep 0.05; done; '
+                f'if ! test -f "{ready_file.as_posix()}"; then kill -KILL "$TARGET_PID" 2>/dev/null || true; exit 99; fi; '
+                f'kill -{sig_name} "$TARGET_PID" 2>/dev/null || true; '
+                f'wait "$TARGET_PID"'
+            )
+            proc_res = subprocess.run(
+                [bash_path, "-c", wrapper],
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=15,
+            )
+            rc = proc_res.returncode
+            out = proc_res.stdout + proc_res.stderr
 
-    # (b) Running scanner + freshclam failure -> recovers prior DB, logs warning, still exits nonzero
-    rc_b, out_b, calls_b = _run_update({"MOCK_WAS_RUNNING": "true", "MOCK_FRESHCLAM_EXIT": "2"})
-    assert rc_b == 2
-    assert "clamav_freshclam_failed" in out_b
-    assert "clamav_recovered_with_prior_db" in out_b
-    assert "stop clamav" in calls_b and "up -d clamav" in calls_b
+        calls_log = state_log.read_text(encoding="utf-8")
+        assert "MOCK_DOCKER_CALL:" in calls_log, "Mock docker CLI was shadowed by system docker!"
+        return rc, out, calls_log, sleep_pid_file
 
-    # (c) FreshClam timeout -> recovers running scanner and exits 124
-    rc_c, out_c, calls_c = _run_update(
-        {"MOCK_WAS_RUNNING": "true", "MOCK_FRESHCLAM_SLEEP": "3", "FRESHCLAM_TIMEOUT_SECONDS": "1"}
+    # Case E: Stopped scanner stays stopped (never blindly started)
+    rc_e, out_e, calls_e, _ = _run_update({"MOCK_WAS_RUNNING": "false", "MOCK_FRESHCLAM_EXIT": "0"})
+    assert rc_e == 0, out_e
+    assert "clamav_was_already_stopped" in out_e
+    assert " up -d clamav" not in calls_e
+
+    # Case C: Running scanner + freshclam failure -> recovers prior DB, logs warning, exits 2
+    rc_c, out_c, calls_c, _ = _run_update({"MOCK_WAS_RUNNING": "true", "MOCK_FRESHCLAM_EXIT": "2"})
+    assert rc_c == 2, out_c
+    assert "clamav_freshclam_failed" in out_c
+    assert "clamav_recovered_with_prior_db" in out_c
+    assert "stop clamav" in calls_c and "up -d clamav" in calls_c
+
+    # Bounded timeout: FreshClam timeout -> recovers running scanner, kills child sleep, exits 124
+    rc_to, out_to, calls_to, pid_to = _run_update(
+        {"MOCK_WAS_RUNNING": "true", "MOCK_FRESHCLAM_SLEEP": "10", "FRESHCLAM_TIMEOUT_SECONDS": "1"}
     )
-    assert rc_c == 124
-    assert "clamav_freshclam_timed_out" in out_c
-    assert "up -d clamav" in calls_c
+    assert rc_to == 124, out_to
+    assert "clamav_freshclam_timed_out" in out_to
+    assert "up -d clamav" in calls_to
+    _assert_no_orphan_pid(pid_to)
 
-    # (d) Failed freshclam + unhealthy recovery -> fails recovery healthcheck with exit 1
-    rc_d, out_d, _ = _run_update(
+    # Case D: Failed freshclam + unhealthy recovery -> fails recovery healthcheck with exit 1
+    rc_d, out_d, _, _ = _run_update(
         {"MOCK_WAS_RUNNING": "true", "MOCK_FRESHCLAM_EXIT": "2", "MOCK_HEALTH_STATUS": "unhealthy"}
     )
-    assert rc_d == 1
+    assert rc_d == 1, out_d
     assert "clamav_recovery_health_failed" in out_d
 
-    # (e) SIGTERM mid-freshclam -> interrupts cleanly, attempts recovery start, exits nonzero
-    rc_e, out_e, calls_e = _run_update(
-        {"MOCK_WAS_RUNNING": "true", "MOCK_FRESHCLAM_SLEEP": "5", "FRESHCLAM_TIMEOUT_SECONDS": "30"},
-        sigterm_after=0.5,
+    # Case A: SIGTERM during active freshclam -> interrupts deterministically, zero orphans, recovers scanner (143)
+    rc_term, out_term, calls_term, pid_term = _run_update_with_signal(
+        "TERM",
+        {"MOCK_WAS_RUNNING": "true", "MOCK_FRESHCLAM_SLEEP": "15", "FRESHCLAM_TIMEOUT_SECONDS": "30"},
     )
-    assert rc_e != 0
-    assert "clamav_attempting_recovery_start" in out_e
-    assert "up -d clamav" in calls_e
+    assert rc_term == 143, out_term
+    assert "clamav_update_interrupted_by_signal" in out_term
+    assert "clamav_attempting_recovery_start" in out_term
+    assert "clamav_recovered_with_prior_db" in out_term
+    assert "up -d clamav" in calls_term
+    _assert_no_orphan_pid(pid_term)
+
+    # Case B: SIGINT during active freshclam (deterministic POSIX session delivery on Linux CI; Windows lacks POSIX SIGINT)
+    if os.name == "posix":
+        rc_int, out_int, calls_int, pid_int = _run_update_with_signal(
+            "INT",
+            {"MOCK_WAS_RUNNING": "true", "MOCK_FRESHCLAM_SLEEP": "15", "FRESHCLAM_TIMEOUT_SECONDS": "30"},
+        )
+        assert rc_int == 130, out_int
+        assert "clamav_update_interrupted_by_signal" in out_int
+        assert "clamav_attempting_recovery_start" in out_int
+        assert "clamav_recovered_with_prior_db" in out_int
+        assert "up -d clamav" in calls_int
+        _assert_no_orphan_pid(pid_int)

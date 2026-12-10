@@ -9,6 +9,7 @@ set -euo pipefail
 COMPOSE_FILE="${COMPOSE_FILE:-docker-compose.staging.yml}"
 ENV_FILE="${ENV_FILE:-/opt/inherit/.env.staging}"
 FRESHCLAM_TIMEOUT_SECONDS="${FRESHCLAM_TIMEOUT_SECONDS:-180}"
+FRESHCLAM_KILL_AFTER_SECONDS="${FRESHCLAM_KILL_AFTER_SECONDS:-10}"
 HEALTH_WAIT_ITERATIONS="${HEALTH_WAIT_ITERATIONS:-30}"
 
 log_json() {
@@ -62,11 +63,21 @@ CHILD_PID=""
 
 cleanup_on_exit() {
   local rc="$?"
+  trap - EXIT INT TERM
   if [[ "${FINAL_EXIT}" -eq 0 && "${rc}" -ne 0 ]]; then
     FINAL_EXIT="${rc}"
   fi
   if [[ -n "${CHILD_PID}" ]] && kill -0 "${CHILD_PID}" >/dev/null 2>&1; then
     kill -TERM "${CHILD_PID}" >/dev/null 2>&1 || true
+    for _ in 1 2 3 4 5; do
+      if ! kill -0 "${CHILD_PID}" >/dev/null 2>&1; then
+        break
+      fi
+      sleep 0.2
+    done
+    if kill -0 "${CHILD_PID}" >/dev/null 2>&1; then
+      kill -KILL "${CHILD_PID}" >/dev/null 2>&1 || true
+    fi
     wait "${CHILD_PID}" >/dev/null 2>&1 || true
     CHILD_PID=""
   fi
@@ -93,7 +104,9 @@ on_signal() {
   log_json "ERROR" "clamav_update_interrupted_by_signal"
   FINAL_EXIT="${code}"
   if [[ -n "${CHILD_PID}" ]] && kill -0 "${CHILD_PID}" >/dev/null 2>&1; then
-    kill "-${sig}" "${CHILD_PID}" >/dev/null 2>&1 || true
+    # Use SIGTERM even on SIGINT: POSIX ignores SIGINT on non-interactive '&' children,
+    # whereas SIGTERM allows timeout + docker compose to clean up child processes cleanly.
+    kill -TERM "${CHILD_PID}" >/dev/null 2>&1 || true
   fi
   exit "${code}"
 }
@@ -127,7 +140,7 @@ fi
 
 # 2. Run bounded-timeout one-shot freshclam updating persistent inherit_clamav_db volume
 set +e
-timeout -k 10 "${FRESHCLAM_TIMEOUT_SECONDS}" \
+timeout -k "${FRESHCLAM_KILL_AFTER_SECONDS}" "${FRESHCLAM_TIMEOUT_SECONDS}" \
   docker compose --env-file "${ENV_FILE}" -f "${COMPOSE_FILE}" run --rm --no-deps \
   -e CLAMAV_NO_FRESHCLAMD=false \
   --entrypoint freshclam \
