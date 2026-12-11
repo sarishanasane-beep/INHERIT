@@ -404,7 +404,25 @@ class AssistantAskRequest(BaseModel):
 class CodeComponentCreate(BaseModel):
     model_config = ConfigDict(extra="forbid")
     name: str = Field(..., min_length=1, max_length=200)
-    component_type: Literal["service", "module", "api_route", "model", "worker", "ui", "external"]
+    component_type: Literal[
+        "repository",
+        "directory",
+        "file",
+        "module",
+        "api_endpoint",
+        "api_route",
+        "db_model",
+        "model",
+        "db_migration",
+        "worker",
+        "frontend_component",
+        "test_suite",
+        "technical_decision",
+        "task",
+        "service",
+        "ui",
+        "external",
+    ]
     repo_path: str = Field(default="", max_length=400)
     description: str = Field(default="", max_length=5000)
     owner_user_id: str | None = None
@@ -413,7 +431,28 @@ class CodeComponentCreate(BaseModel):
 class CodeComponentUpdate(BaseModel):
     model_config = ConfigDict(extra="forbid")
     name: str | None = Field(default=None, min_length=1, max_length=200)
-    component_type: Literal["service", "module", "api_route", "model", "worker", "ui", "external"] | None = None
+    component_type: (
+        Literal[
+            "repository",
+            "directory",
+            "file",
+            "module",
+            "api_endpoint",
+            "api_route",
+            "db_model",
+            "model",
+            "db_migration",
+            "worker",
+            "frontend_component",
+            "test_suite",
+            "technical_decision",
+            "task",
+            "service",
+            "ui",
+            "external",
+        ]
+        | None
+    ) = None
     repo_path: str | None = Field(default=None, max_length=400)
     description: str | None = Field(default=None, max_length=5000)
     owner_user_id: str | None = None
@@ -423,7 +462,21 @@ class CodeRelationshipCreate(BaseModel):
     model_config = ConfigDict(extra="forbid")
     source_component_id: str = Field(..., min_length=1, max_length=36)
     target_component_id: str = Field(..., min_length=1, max_length=36)
-    relationship_type: Literal["calls", "depends_on", "reads", "writes", "publishes"]
+    relationship_type: Literal[
+        "contains",
+        "imports",
+        "modified_by",
+        "tested_by",
+        "implements",
+        "depends_on",
+        "related_to",
+        "documented_by",
+        "decided_by",
+        "calls",
+        "reads",
+        "writes",
+        "publishes",
+    ]
     evidence_source_id: str | None = None
 
 
@@ -480,3 +533,32 @@ class PublicGitHubConnectRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
     repo_url: str = Field(..., min_length=1, max_length=500)
     branch: str = Field(default="main", min_length=1, max_length=128)
+
+
+class GitHubSyncTriggerRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    defer_to_worker: bool = False
+    idempotency_key: str | None = Field(default=None, max_length=128)
+
+
+class ContributionLinkCreateRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    contribution_type: Literal["commit", "pull_request", "changed_file"]
+    contribution_id: str = Field(..., min_length=1, max_length=36)
+    target_type: Literal[
+        "task",
+        "decision",
+        "open_question",
+        "knowledge_fact",
+        "handover_version",
+        "conversation",
+        "code_component",
+    ]
+    target_id: str = Field(..., min_length=1, max_length=36)
+    rationale: str = Field(default="", max_length=2000)
+
+
+class ContributionLinkReviewRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    action: Literal["confirm", "reject", "supersede"]
+    notes: str = Field(default="", max_length=2000)

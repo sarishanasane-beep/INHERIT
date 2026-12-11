@@ -102,6 +102,8 @@ export function OverviewPanel({
       onError(null);
       onNotice("Public GitHub repository configured.");
       qc.invalidateQueries({ queryKey: ["projects", activeOrgId] });
+      qc.invalidateQueries({ queryKey: ["github-repos", baseProjectPath] });
+      qc.invalidateQueries({ queryKey: ["codemap", baseProjectPath] });
     },
     onError: (err) => onError(err.message),
   });

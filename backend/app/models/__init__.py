@@ -8,6 +8,14 @@ from backend.app.models.collaboration import (
     TaskDependency,
     TaskHistory,
 )
+from backend.app.models.github import (
+    ContributionLink,
+    ProjectRepository,
+    RepositoryChangedFile,
+    RepositoryCommit,
+    RepositoryPullRequest,
+    RepositorySyncRun,
+)
 from backend.app.models.handover import (
     Handover,
     HandoverAccessGrant,
@@ -50,6 +58,7 @@ __all__ = [
     "BackgroundJob",
     "CodeComponent",
     "CodeRelationship",
+    "ContributionLink",
     "Conversation",
     "ConversationParticipant",
     "CorrectionRequest",
@@ -71,6 +80,11 @@ __all__ = [
     "OrganizationMember",
     "Project",
     "ProjectMember",
+    "ProjectRepository",
+    "RepositoryChangedFile",
+    "RepositoryCommit",
+    "RepositoryPullRequest",
+    "RepositorySyncRun",
     "SourceChunk",
     "SourceRecordModel",
     "Task",

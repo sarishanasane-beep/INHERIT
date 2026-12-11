@@ -318,6 +318,17 @@ export interface CodeComponentItem {
   description: string;
   owner_user_id: string | null;
   source_ref: string | null;
+  project_repository_id?: string | null;
+  evidence_source_id?: string | null;
+  verification_status?: string;
+  last_synced_at?: string | null;
+  metadata?: {
+    categories?: string[];
+    static_imports?: string[];
+    commit_touches?: number;
+    has_doc_or_decision_link?: boolean;
+    [key: string]: unknown;
+  };
 }
 
 export interface CodeRelationshipItem {
@@ -326,12 +337,134 @@ export interface CodeRelationshipItem {
   target_component_id: string;
   relationship_type: string;
   evidence_source_id: string | null;
+  project_repository_id?: string | null;
+  confidence?: number;
+  verification_status?: string;
+  evidence_detail?: string | null;
+}
+
+export interface KnowledgeRiskSignal {
+  signal_type: string;
+  severity: string;
+  label: string;
+  title: string;
+  description: string;
+  subject_type: string;
+  subject_ref: string;
+  evidence_ids: string[];
 }
 
 export interface CodeMapData {
   components: CodeComponentItem[];
   relationships: CodeRelationshipItem[];
+  knowledge_risks?: KnowledgeRiskSignal[];
   limitations: string[];
+}
+
+export interface RepositorySyncRunItem {
+  id: string;
+  status: string;
+  commits_fetched: number;
+  pulls_fetched: number;
+  files_processed: number;
+  api_requests_made: number;
+  bytes_fetched: number;
+  error_category: string | null;
+  error_message: string | null;
+  started_at: string | null;
+  completed_at: string | null;
+}
+
+export interface ProjectRepositoryItem {
+  id: string;
+  owner: string;
+  repo_name: string;
+  full_name: string;
+  repo_url: string;
+  default_branch: string;
+  visibility: string;
+  description: string;
+  connection_status: string;
+  sync_cursor_sha: string | null;
+  last_synced_at: string | null;
+  last_error: string | null;
+  metadata: Record<string, unknown>;
+  latest_sync_run: RepositorySyncRunItem | null;
+}
+
+export interface ContributionLinkItem {
+  id: string;
+  project_repository_id: string;
+  contribution_type: string;
+  contribution_id: string;
+  target_type: string;
+  target_id: string;
+  target_label: string;
+  link_status: string;
+  origin: string;
+  confidence: number;
+  rationale: string;
+  evidence_source_ids: string[];
+  reviewed_by_user_id: string | null;
+  reviewed_at: string | null;
+  review_notes: string | null;
+  created_at: string;
+}
+
+export interface RepositoryChangedFileItem {
+  id: string;
+  file_path: string;
+  previous_path: string | null;
+  directory_path: string;
+  change_status: string;
+  additions: number;
+  deletions: number;
+  diff_excerpt: string;
+  diff_truncated: boolean;
+  categories: string[];
+  static_imports: string[];
+  source_record_id: string | null;
+}
+
+export interface RepositoryCommitItem {
+  id: string;
+  project_repository_id: string;
+  sha: string;
+  branch: string;
+  title: string;
+  message: string;
+  author_name: string;
+  author_login: string | null;
+  committed_at: string | null;
+  html_url: string;
+  additions: number;
+  deletions: number;
+  changed_files_count: number;
+  classification_tags: string[];
+  source_record_id: string | null;
+  links: ContributionLinkItem[];
+  files?: RepositoryChangedFileItem[];
+}
+
+export interface RepositoryPullRequestItem {
+  id: string;
+  project_repository_id: string;
+  pr_number: number;
+  title: string;
+  description: string;
+  state: string;
+  is_merged: boolean;
+  author_login: string | null;
+  base_branch: string;
+  head_branch: string;
+  html_url: string;
+  opened_at: string | null;
+  merged_at: string | null;
+  classification_tags: string[];
+  commit_shas: string[];
+  source_record_id: string | null;
+  links: ContributionLinkItem[];
+  files?: RepositoryChangedFileItem[];
 }
 
 export interface HandoverSummary {

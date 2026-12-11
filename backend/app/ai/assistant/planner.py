@@ -63,28 +63,64 @@ _STOPWORDS = {
 _INTENT_RULES: list[tuple[QueryIntent, tuple[str, ...], list[str]]] = [
     (
         QueryIntent.TECHNICAL_DECISION,
-        ("decision", "decisions", "why", "adr", "chosen", "alternative", "alternatives", "rationale", "superseded"),
-        ["decision", "knowledge_fact", "source"],
+        ("decision", "decisions", "adr", "chosen", "alternative", "alternatives", "rationale", "superseded"),
+        ["decision", "knowledge_fact", "source", "github_pull_request"],
+    ),
+    (
+        QueryIntent.GITHUB_CONTRIBUTION,
+        (
+            "github",
+            "commit",
+            "commits",
+            "pull request",
+            "pull requests",
+            "diff",
+            "changed files",
+            "changed in",
+            "changed recently",
+            "modified",
+            "migration",
+            "migrations",
+            "undocumented",
+            "no associated documentation",
+            "code map",
+            "repository",
+        ),
+        [
+            "github_commit",
+            "github_pull_request",
+            "github_changed_file",
+            "contribution_link",
+            "github_risk_signal",
+            "code_component",
+            "decision",
+            "task",
+        ],
     ),
     (
         QueryIntent.WORK_PROGRESS,
         ("task", "tasks", "blocked", "blocker", "blockers", "unfinished", "remaining", "todo", "to_do", "in_progress", "backlog", "dependency", "dependencies", "progress"),
-        ["task", "open_question", "handover"],
+        ["task", "open_question", "handover", "contribution_link"],
     ),
     (
         QueryIntent.OPEN_QUESTIONS_RISKS,
         ("open question", "open questions", "question", "questions", "unresolved", "risk", "risks", "concern", "concerns", "conflict", "contradiction"),
-        ["open_question", "knowledge_fact", "decision"],
+        ["open_question", "knowledge_fact", "decision", "github_risk_signal"],
     ),
     (
         QueryIntent.KNOWLEDGE_CONTINUITY,
-        ("handover", "onboarding", "new member", "understand first", "changed recently", "departing", "continuity", "replaced"),
-        ["handover", "knowledge_fact", "decision", "open_question"],
+        ("handover", "onboarding", "new member", "understand first", "departing", "continuity", "replaced"),
+        ["handover", "knowledge_fact", "decision", "open_question", "github_commit"],
     ),
     (
         QueryIntent.PROJECT_OVERVIEW,
         ("built", "architecture", "component", "components", "overview", "purpose", "tech stack", "goals", "system", "module"),
-        ["project_metadata", "code_component", "source", "decision"],
+        ["project_metadata", "code_component", "source", "decision", "github_commit"],
+    ),
+    (
+        QueryIntent.TECHNICAL_DECISION,
+        ("why",),
+        ["decision", "knowledge_fact", "source"],
     ),
 ]
 
@@ -95,6 +131,12 @@ _SAFE_INTENT_SYNONYMS: dict[str, tuple[str, ...]] = {
     "superseded": ("superseded",),
     "contradiction": ("contradicted", "conflict"),
     "conflict": ("contradicted",),
+    "migration": ("db_migration", "migrations", "migration"),
+    "migrations": ("db_migration", "migrations", "migration"),
+    "security": ("security_sensitive", "auth", "authentication"),
+    "authentication": ("security_sensitive", "auth"),
+    "undocumented": ("undocumented_hotspot", "documentation", "signal"),
+    "documentation": ("undocumented_hotspot", "documentation"),
 }
 
 

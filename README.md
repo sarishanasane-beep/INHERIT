@@ -6,8 +6,8 @@
 
 ## Architecture & Repository Layout
 
-- `backend/app/` — FastAPI modular monolith (`/api/v1`), Pydantic v2 schemas, SQLAlchemy 2 ORM models, deterministic multi-format ingestion (`backend/app/ingestion/` for PDF, DOCX, TXT, Markdown, CSV), tenant-scoped repositories, security/RBAC, AI provider abstractions (`ai/assistant/` orchestration engine), Knowledge Engine, and Handover Engine
-- `backend/migrations/` — Alembic versioned schema migrations (`20261209_0001_initial_schema` through `20261210_0007_assistant_metadata_and_idempotency`)
+- `backend/app/` — FastAPI modular monolith (`/api/v1`), Pydantic v2 schemas, SQLAlchemy 2 ORM models, deterministic multi-format ingestion (`backend/app/ingestion/`), SSRF-safe public GitHub Contribution Intelligence & static Code Map (`backend/app/integrations/`, `services/github_sync_service.py`), tenant-scoped repositories, security/RBAC, AI assistant orchestration (`ai/assistant/`), Knowledge Engine, and Handover Engine
+- `backend/migrations/` — Alembic versioned schema migrations (`20261209_0001_initial_schema` through `20261211_0008_github_contribution_intelligence`)
 - `worker/` — Tenant-aware background job runner sharing domain services
 - `frontend/` — React + TypeScript + Vite + Tailwind CSS + TanStack Query SPA
 - `scripts/` — Phase 0 deterministic validation spike (`phase0_spike.py`) and local seed script (`seed_dev_db.py`)

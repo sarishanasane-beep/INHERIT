@@ -24,7 +24,7 @@ FastAPI Backend (Modular Monolith)
    ├── api/v1/      (Versioned REST routers + Pydantic request/response schemas)
    ├── ai/          (AIProvider abstraction, prompts, span_validator, extraction, retrieval, assistant/ orchestration, evaluation)
    ├── ingestion/   (Deterministic parsers for PDF/DOCX/TXT/MD/CSV + bounded offset chunking)
-   └── integrations/(Object storage abstraction, public GitHub URL-validated sync)
+   └── integrations/(Object storage abstraction, SSRF-safe public GitHub Contribution Intelligence sync & static Code Map analyzer)
    |
    +---> PostgreSQL (Primary DB + Full-Text Search + RLS policies)
    +---> Object Storage (Local safe dev store / S3-compatible interface)

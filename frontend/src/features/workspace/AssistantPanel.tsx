@@ -16,7 +16,7 @@ interface Props {
   baseProjectPath: string;
   onError: (msg: string | null) => void;
   onNotice: (msg: string | null) => void;
-  onNavigateTab?: (tab: "documents" | "knowledge") => void;
+  onNavigateTab?: (tab: "documents" | "knowledge" | "github") => void;
 }
 
 const SAMPLE_PROMPTS = [
@@ -25,6 +25,9 @@ const SAMPLE_PROMPTS = [
   "Which tasks are blocked or unfinished?",
   "What are the unresolved questions and risks?",
   "What should a new member understand first?",
+  "What changed in authentication or security recently?",
+  "Which pull requests modified database migrations?",
+  "Which files have no associated documentation?",
 ];
 
 const UNCERTAINTY_DISPLAY: Record<string, string> = {
@@ -326,6 +329,16 @@ export function AssistantPanel({ token, baseProjectPath, onError, onNotice, onNa
                   >
                     <FileText className="h-3 w-3" />
                     Inspect in Documents
+                  </button>
+                )}
+                {expandedCitation.citation.record_type.startsWith("github_") && (
+                  <button
+                    type="button"
+                    onClick={() => onNavigateTab("github")}
+                    className="inline-flex items-center gap-1 rounded border border-slate-300 px-2 py-0.5 text-[11px] font-medium text-slate-700 hover:bg-slate-50"
+                  >
+                    <FileText className="h-3 w-3" />
+                    Inspect in GitHub &amp; Changes
                   </button>
                 )}
                 <button

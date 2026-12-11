@@ -688,4 +688,131 @@ describe("INHERIT Frontend", () => {
     });
     expect((screen.getByPlaceholderText(/ask a question/i) as HTMLTextAreaElement).value).toBe("");
   });
+
+  it("supports GitHub Contribution Intelligence connection, timeline, detail, link confirmation, and Code Map filtering", async () => {
+    sessionStorage.setItem("inherit_auth_token", "t-gh");
+    sessionStorage.setItem("inherit_auth_user", JSON.stringify({ id: "u-1", email: "a@b.com", display_name: "Alice" }));
+
+    let connected = false;
+    let linkStatus = "suggested";
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        if (url.endsWith("/organizations")) {
+          return mockJsonResponse([{ id: "org-1", name: "Acme", slug: "acme", role: "org_owner" }]);
+        }
+        if (url.endsWith("/organizations/org-1/projects")) {
+          return mockJsonResponse([
+            { id: "proj-1", organization_id: "org-1", name: "Telemetry", slug: "telemetry", description: "", status: "active", role: "project_owner" },
+          ]);
+        }
+        if (url.endsWith("/github/repositories") && init?.method === "POST") {
+          connected = true;
+          return mockJsonResponse({ id: "repo-1", full_name: "octocat-org/telemetry", connection_status: "configured" }, 201);
+        }
+        if (url.endsWith("/github/repositories")) {
+          return mockJsonResponse({
+            repositories: connected
+              ? [{
+                  id: "repo-1",
+                  owner: "octocat-org",
+                  repo_name: "telemetry",
+                  full_name: "octocat-org/telemetry",
+                  repo_url: "https://github.com/octocat-org/telemetry",
+                  default_branch: "main",
+                  visibility: "public",
+                  description: "Telemetry repo",
+                  connection_status: "synced",
+                  sync_cursor_sha: "abc1234",
+                  last_synced_at: "2026-12-10T10:00:00Z",
+                  last_error: null,
+                  metadata: {},
+                  latest_sync_run: { id: "run-1", status: "succeeded", commits_fetched: 1, pulls_fetched: 1, files_processed: 1, api_requests_made: 3, bytes_fetched: 1024, error_category: null, error_message: null, started_at: null, completed_at: null },
+                }]
+              : [],
+            risk_signals: connected
+              ? [{ signal_type: "unowned_module", severity: "low", label: "signal", title: "Unowned auth_oidc.py", description: "Needs owner", subject_type: "code_component", subject_ref: "auth_oidc.py", evidence_ids: ["c-1"] }]
+              : [],
+          });
+        }
+        if (url.includes("/github/contributions/commits/commit-1")) {
+          return mockJsonResponse({
+            id: "commit-1",
+            project_repository_id: "repo-1",
+            sha: "abc1234567890",
+            branch: "main",
+            title: "Harden OIDC verifier",
+            message: "Harden OIDC verifier in auth_oidc.py",
+            author_name: "Alice",
+            author_login: "alice",
+            committed_at: "2026-12-10T10:00:00Z",
+            html_url: "https://github.com/octocat-org/telemetry/commit/abc1234",
+            additions: 10,
+            deletions: 2,
+            changed_files_count: 1,
+            classification_tags: ["security_sensitive"],
+            source_record_id: "src-c1",
+            files: [
+              { id: "f-1", file_path: "backend/app/security/auth_oidc.py", previous_path: null, directory_path: "backend/app/security", change_status: "modified", additions: 10, deletions: 2, diff_excerpt: "+from core import settings", diff_truncated: false, categories: ["security_sensitive"], static_imports: ["core"], source_record_id: "src-f1" },
+            ],
+            links: [
+              { id: "lnk-1", project_repository_id: "repo-1", contribution_type: "commit", contribution_id: "commit-1", target_type: "task", target_id: "task-1", target_label: "Audit OIDC", link_status: linkStatus, origin: linkStatus === "confirmed" ? "human_confirmed" : "deterministic_rule", confidence: 0.8, rationale: "Matched auth_oidc", evidence_source_ids: ["src-c1"], reviewed_by_user_id: null, reviewed_at: null, review_notes: null, created_at: "2026-12-10T10:00:00Z" },
+            ],
+          });
+        }
+        if (url.includes("/github/contributions")) {
+          return mockJsonResponse({
+            commits: connected
+              ? [{ id: "commit-1", project_repository_id: "repo-1", sha: "abc1234567890", branch: "main", title: "Harden OIDC verifier", message: "Harden OIDC", author_name: "Alice", author_login: "alice", committed_at: "2026-12-10T10:00:00Z", html_url: "", additions: 10, deletions: 2, changed_files_count: 1, classification_tags: ["security_sensitive"], source_record_id: "src-c1", links: [] }]
+              : [],
+            pull_requests: [],
+          });
+        }
+        if (url.endsWith("/github/links/lnk-1/review") && init?.method === "POST") {
+          linkStatus = "confirmed";
+          return mockJsonResponse({ id: "lnk-1", link_status: "confirmed" });
+        }
+        if (url.includes("/code-map")) {
+          return mockJsonResponse({
+            components: [
+              { id: "cc-1", name: "auth_oidc.py", component_type: "file", repo_path: "backend/app/security/auth_oidc.py", description: "Synced security file", owner_user_id: null, source_ref: "github_sync", verification_status: "verified", last_synced_at: "2026-12-10T10:00:00Z", metadata: { static_imports: ["core"], has_doc_or_decision_link: false } },
+            ],
+            relationships: [],
+            limitations: ["Bounded static AST only."],
+          });
+        }
+        return mockJsonResponse([]);
+      })
+    );
+
+    render(<App />);
+    expect(await screen.findByText("Telemetry")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: /github & changes/i }));
+
+    // Connect repository
+    fireEvent.change(await screen.findByLabelText(/github repository url/i), {
+      target: { value: "https://github.com/octocat-org/telemetry" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: /connect repository/i }));
+
+    expect(await screen.findByText("octocat-org/telemetry")).toBeInTheDocument();
+    expect(await screen.findByText(/Unowned auth_oidc.py/i)).toBeInTheDocument();
+
+    // Inspect commit detail, static import, and confirm suggested knowledge link
+    fireEvent.click(await screen.findByText(/Harden OIDC verifier/i));
+    expect(await screen.findByText("backend/app/security/auth_oidc.py")).toBeInTheDocument();
+    expect(await screen.findByText(/Static imports:/i)).toBeInTheDocument();
+
+    fireEvent.click(await screen.findByRole("button", { name: /confirm link/i }));
+    await waitFor(() => {
+      expect(linkStatus).toBe("confirmed");
+    });
+
+    // Navigate to Code Map & inspect synced component metadata
+    fireEvent.click(screen.getByRole("button", { name: /code map/i }));
+    fireEvent.click(await screen.findByText("backend/app/security/auth_oidc.py"));
+    expect(await screen.findByText(/No linked docs\/decisions yet/i)).toBeInTheDocument();
+  });
 });

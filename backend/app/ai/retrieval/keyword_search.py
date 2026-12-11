@@ -11,6 +11,13 @@ from sqlalchemy import String, and_, cast, select
 from sqlalchemy.orm import Session
 
 from backend.app.models.collaboration import Conversation, Message, Task, TaskDependency
+from backend.app.models.github import (
+    ContributionLink,
+    ProjectRepository,
+    RepositoryChangedFile,
+    RepositoryCommit,
+    RepositoryPullRequest,
+)
 from backend.app.models.handover import (
     Handover,
     HandoverAccessGrant,
@@ -275,6 +282,10 @@ def collect_project_evidence_candidates(
                     "reason": _classify_source_exclusion_reason(src, doc, ver),
                 }
             )
+            continue
+
+        # GitHub commit/PR/file sources are indexed with dedicated contribution provenance in section 9.
+        if src.source_type in {"github_commit", "github_pull_request", "github_changed_file"}:
             continue
 
         doc_id = doc.id if doc is not None else None
@@ -660,6 +671,194 @@ def collect_project_evidence_candidates(
                         full_excerpt=msg.content[:900],
                         score=_apply_boost("conversation_message", score),
                         origin="stated_by_member",
+                    )
+                )
+
+    # 9. Public GitHub Contributions & Contribution Links (strictly non-archived repos)
+    all_repos = list(
+        db.scalars(
+            select(ProjectRepository).where(
+                ProjectRepository.organization_id == organization_id,
+                ProjectRepository.project_id == project_id,
+            )
+        ).all()
+    )
+    active_repo_ids = {r.id for r in all_repos if r.archived_at is None and r.connection_status != "disconnected"}
+    archived_repo_ids = {r.id for r in all_repos} - active_repo_ids
+    for ar_id in archived_repo_ids:
+        excluded_notes.append({"record_type": "project_repository", "record_id": ar_id, "reason": "deleted"})
+
+    if active_repo_ids:
+        gh_commits = list(
+            db.scalars(
+                select(RepositoryCommit).where(
+                    RepositoryCommit.organization_id == organization_id,
+                    RepositoryCommit.project_id == project_id,
+                    RepositoryCommit.project_repository_id.in_(active_repo_ids),
+                )
+            ).all()
+        )
+        gh_prs = list(
+            db.scalars(
+                select(RepositoryPullRequest).where(
+                    RepositoryPullRequest.organization_id == organization_id,
+                    RepositoryPullRequest.project_id == project_id,
+                    RepositoryPullRequest.project_repository_id.in_(active_repo_ids),
+                )
+            ).all()
+        )
+        gh_files = list(
+            db.scalars(
+                select(RepositoryChangedFile).where(
+                    RepositoryChangedFile.organization_id == organization_id,
+                    RepositoryChangedFile.project_id == project_id,
+                    RepositoryChangedFile.project_repository_id.in_(active_repo_ids),
+                )
+            ).all()
+        )
+        gh_links = list(
+            db.scalars(
+                select(ContributionLink).where(
+                    ContributionLink.organization_id == organization_id,
+                    ContributionLink.project_id == project_id,
+                    ContributionLink.project_repository_id.in_(active_repo_ids),
+                )
+            ).all()
+        )
+
+        files_by_commit: dict[str, list[RepositoryChangedFile]] = {}
+        for cf in gh_files:
+            if cf.commit_id:
+                files_by_commit.setdefault(cf.commit_id, []).append(cf)
+
+        for c in gh_commits:
+            tags = json.loads(c.classification_tags_json or "[]")
+            c_files = [f.file_path for f in files_by_commit.get(c.id, [])]
+            searchable = f"commit {c.sha} {c.title} {c.message} {c.author_login or c.author_name} {' '.join(tags)} {' '.join(c_files)}"
+            score = _score_text(tokens, searchable)
+            if score > 0:
+                excerpt = (
+                    f"GitHub Commit {c.sha[:7]} ({c.branch}) by {c.author_login or c.author_name or 'unknown'}: "
+                    f"{c.title}. Files: {', '.join(c_files[:10]) or 'none'}. Tags: {', '.join(tags)}."
+                )
+                hits.append(
+                    RetrievalHit(
+                        record_type="github_commit",
+                        record_id=c.id,
+                        title=f"Commit {c.sha[:7]}: {c.title[:80]}",
+                        snippet=excerpt[:320],
+                        full_excerpt=f"{excerpt}\n{c.message[:450]}"[:1000],
+                        score=_apply_boost("github_commit", score),
+                        origin="imported_external",
+                        validation_status="verified_against_source",
+                        source_id=c.source_record_id,
+                        location_label=f"commit {c.sha[:7]} ({c.branch})",
+                        checksum_or_version=f"sha:{c.sha[:12]}",
+                    )
+                )
+
+        for pr in gh_prs:
+            tags = json.loads(pr.classification_tags_json or "[]")
+            searchable = f"pull request pr {pr.pr_number} {pr.title} {pr.description} {pr.state} {' '.join(tags)}"
+            score = _score_text(tokens, searchable)
+            if score > 0:
+                excerpt = (
+                    f"GitHub PR #{pr.pr_number} [{pr.state}] ({pr.head_branch}->{pr.base_branch}): "
+                    f"{pr.title}. Tags: {', '.join(tags)}."
+                )
+                hits.append(
+                    RetrievalHit(
+                        record_type="github_pull_request",
+                        record_id=pr.id,
+                        title=f"PR #{pr.pr_number}: {pr.title[:80]}",
+                        snippet=excerpt[:320],
+                        full_excerpt=f"{excerpt}\n{pr.description[:450]}"[:1000],
+                        score=_apply_boost("github_pull_request", score),
+                        origin="imported_external",
+                        validation_status="verified_against_source",
+                        source_id=pr.source_record_id,
+                        location_label=f"PR #{pr.pr_number} ({pr.state})",
+                        checksum_or_version=f"pr:{pr.pr_number}:{pr.state}",
+                    )
+                )
+
+        for cf in gh_files:
+            cats = json.loads(cf.categories_json or "[]")
+            searchable = f"{cf.file_path} {cf.directory_path} {cf.change_status} {' '.join(cats)} {cf.diff_excerpt[:400]}"
+            score = _score_text(tokens, searchable)
+            if score > 0:
+                excerpt = (
+                    f"Changed file {cf.file_path} ({cf.change_status}, +{cf.additions}/-{cf.deletions}, categories={','.join(cats)}): "
+                    f"{cf.diff_excerpt[:450]}"
+                )
+                hits.append(
+                    RetrievalHit(
+                        record_type="github_changed_file",
+                        record_id=cf.id,
+                        title=cf.file_path,
+                        snippet=excerpt[:320],
+                        full_excerpt=excerpt[:1000],
+                        score=_apply_boost("github_changed_file", score),
+                        origin="observed_in_record",
+                        validation_status="verified_against_source",
+                        source_id=cf.source_record_id,
+                        location_label=cf.file_path[:180],
+                        checksum_or_version=cf.change_status,
+                    )
+                )
+
+        for lnk in gh_links:
+            if lnk.link_status in {"rejected", "superseded"}:
+                excluded_notes.append(
+                    {"record_type": "contribution_link", "record_id": lnk.id, "reason": lnk.link_status}
+                )
+                continue
+            searchable = f"{lnk.contribution_type} {lnk.target_type} {lnk.rationale} {lnk.link_status}"
+            score = _score_text(tokens, searchable)
+            if score > 0:
+                is_confirmed = lnk.link_status == "confirmed"
+                hits.append(
+                    RetrievalHit(
+                        record_type="contribution_link",
+                        record_id=lnk.id,
+                        title=f"Contribution Link ({lnk.contribution_type} -> {lnk.target_type}) [{lnk.link_status}]",
+                        snippet=f"{lnk.link_status} ({lnk.origin}, confidence={lnk.confidence:.2f}): {lnk.rationale}"[:320],
+                        full_excerpt=f"{lnk.link_status} ({lnk.origin}, confidence={lnk.confidence:.2f}): {lnk.rationale}"[:900],
+                        score=_apply_boost("contribution_link", score),
+                        origin=lnk.origin,
+                        validation_status="verified_against_source" if is_confirmed else "unresolved",
+                        review_status=lnk.link_status,
+                        source_id=next(iter(_parse_json_id_list(lnk.evidence_source_ids_json)), None),
+                        location_label=f"{lnk.contribution_type} -> {lnk.target_type}",
+                        checksum_or_version=f"link:{lnk.link_status}",
+                    )
+                )
+
+        if any(tok in {"undocumented", "undocumented_hotspot", "documentation", "risk", "risks", "signal"} for tok in tokens):
+            from backend.app.integrations.github_analysis import compute_knowledge_risk_signals
+
+            risks = compute_knowledge_risk_signals(
+                repos=[r for r in all_repos if r.id in active_repo_ids],
+                commits=gh_commits,
+                changed_files=gh_files,
+                links=gh_links,
+                decisions=decisions,
+                code_components=components,
+            )
+            for idx, sig in enumerate(risks[:4]):
+                sig_text = f"{sig['title']}: {sig['description']}"
+                s_score = max(1, _score_text(tokens, sig_text))
+                hits.append(
+                    RetrievalHit(
+                        record_type="github_risk_signal",
+                        record_id=f"risk_{sig['signal_type']}_{idx}",
+                        title=str(sig["title"])[:200],
+                        snippet=str(sig["description"])[:320],
+                        full_excerpt=f"Signal ({sig['severity']}): {sig_text}"[:900],
+                        score=_apply_boost("github_risk_signal", s_score),
+                        origin="observed_in_record",
+                        validation_status="unresolved",
+                        location_label=str(sig.get("subject_ref") or ""),
                     )
                 )
 

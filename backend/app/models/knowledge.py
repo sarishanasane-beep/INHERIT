@@ -321,6 +321,15 @@ class CodeComponent(Base, UUIDPrimaryKeyMixin, TimestampMixin, OrganizationOwned
         String(36), ForeignKey("users.id", ondelete="SET NULL"), nullable=True
     )
     source_ref: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    project_repository_id: Mapped[str | None] = mapped_column(
+        String(36), ForeignKey("project_repositories.id", ondelete="SET NULL"), nullable=True, index=True
+    )
+    evidence_source_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
+    verification_status: Mapped[str] = mapped_column(
+        String(32), default="manual", server_default="manual", nullable=False
+    )  # manual | verified | suggested
+    last_synced_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    metadata_json: Mapped[str] = mapped_column(Text, default="{}", server_default="{}", nullable=False)
 
 
 class CodeRelationship(Base, UUIDPrimaryKeyMixin, TimestampMixin, OrganizationOwnedMixin):
@@ -344,6 +353,14 @@ class CodeRelationship(Base, UUIDPrimaryKeyMixin, TimestampMixin, OrganizationOw
     )
     relationship_type: Mapped[str] = mapped_column(String(64), nullable=False)
     evidence_source_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
+    project_repository_id: Mapped[str | None] = mapped_column(
+        String(36), ForeignKey("project_repositories.id", ondelete="SET NULL"), nullable=True, index=True
+    )
+    confidence: Mapped[float] = mapped_column(Float, default=1.0, server_default="1.0", nullable=False)
+    verification_status: Mapped[str] = mapped_column(
+        String(32), default="manual", server_default="manual", nullable=False
+    )  # manual | confirmed | suggested | rejected
+    evidence_detail: Mapped[str | None] = mapped_column(String(500), nullable=True)
 
 
 class MemberKnowledgeCard(Base, UUIDPrimaryKeyMixin, TimestampMixin, OrganizationOwnedMixin):

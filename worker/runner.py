@@ -308,6 +308,49 @@ def process_single_job(
                     )
                     if scanned.scan_status == "scan_failed":
                         deferred_scan_retry = True
+                elif job.job_type == "sync_github_repository":
+                    if not job.project_id:
+                        raise ValueError("Job missing required project_id.")
+                    project = db.scalar(
+                        select(Project).where(
+                            Project.organization_id == job.organization_id,
+                            Project.id == job.project_id,
+                        )
+                    )
+                    if project is None or project.status != "active":
+                        raise ValueError("Target project is missing or inactive.")
+                    actor_user_id = str(payload.get("actor_user_id", "")).strip()
+                    repository_id = str(payload.get("repository_id", "")).strip()
+                    sync_run_id = str(payload.get("sync_run_id", "")).strip() or None
+                    if not actor_user_id or not repository_id:
+                        raise ValueError("GitHub sync job missing actor_user_id or repository_id.")
+                    member = db.scalar(
+                        select(ProjectMember).where(
+                            ProjectMember.organization_id == job.organization_id,
+                            ProjectMember.project_id == job.project_id,
+                            ProjectMember.user_id == actor_user_id,
+                        )
+                    )
+                    if member is None or member.role not in PROJECT_WRITE_ROLES:
+                        raise PermissionError("Actor no longer holds project write access.")
+                    from backend.app.services.github_sync_service import execute_repository_sync
+
+                    cfg = settings or get_settings()
+                    sync_run = execute_repository_sync(
+                        db=db,
+                        organization_id=job.organization_id,
+                        project_id=job.project_id,
+                        repository_id=repository_id,
+                        actor_user_id=actor_user_id,
+                        sync_run_id=sync_run_id,
+                        settings=cfg,
+                    )
+                    if sync_run.status == "failed":
+                        if sync_run.error_category in {"rate_limited", "integration_unavailable"}:
+                            deferred_scan_retry = True
+                        else:
+                            terminal_parse_failure = True
+                            terminal_parse_message = sync_run.error_message or "GitHub repository synchronization failed."
                 else:
                     raise ValueError(f"Unsupported job_type '{job.job_type}'.")
 

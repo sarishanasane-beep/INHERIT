@@ -93,7 +93,16 @@ def test_offline_postgresql_migration_sql_contains_rls_and_fks() -> None:
     assert "scan_status" in sql
     assert "scan_checksum" in sql
     assert "UPDATE documents SET scan_checksum = checksum" in sql
-    for table in (*TENANT_TABLES, "source_chunks"):
+    for table in (
+        *TENANT_TABLES,
+        "source_chunks",
+        "project_repositories",
+        "repository_sync_runs",
+        "repository_commits",
+        "repository_pull_requests",
+        "repository_changed_files",
+        "contribution_links",
+    ):
         assert f'ALTER TABLE "{table}" ENABLE ROW LEVEL SECURITY;' in sql
         assert f'ALTER TABLE "{table}" FORCE ROW LEVEL SECURITY;' in sql
 
@@ -149,7 +158,7 @@ def test_live_postgresql_rls_non_superuser_isolation() -> None:
     current_proc = subprocess.run(
         [sys.executable, "-m", "alembic", "current"], env=env, capture_output=True, text=True, check=True
     )
-    assert "20261210_0007" in current_proc.stdout
+    assert "20261211_0008" in current_proc.stdout
 
     admin_engine = create_engine(test_postgres_url, pool_pre_ping=True)
     with admin_engine.begin() as conn:
@@ -705,6 +714,28 @@ def test_live_postgresql_rls_non_superuser_isolation() -> None:
 
         assert process_single_job(sf_pg, job_id, "org-rls-b", settings=cfg) == "not_found"
         assert process_single_job(sf_pg, job_id, org_id, settings=cfg) == "succeeded"
+
+        # Prompt 15 GitHub Contribution Intelligence RLS verification under NOBYPASSRLS
+        repo_resp = pg_client.post(
+            f"/api/v1/organizations/{org_id}/projects/{proj_id}/github/repositories",
+            json={"repo_url": "https://github.com/octocat-org/rls-repo", "branch": "main"},
+            headers=hdrs,
+        )
+        assert repo_resp.status_code == 201, repo_resp.text
+        assert (
+            pg_client.get(
+                f"/api/v1/organizations/{org_id}/projects/{proj_id}/github/repositories",
+                headers=hdrs_b,
+            ).status_code
+            == 404
+        )
+        assert (
+            pg_client.get(
+                f"/api/v1/organizations/{org_id}/projects/{proj_id}/github/contributions",
+                headers=hdrs_b,
+            ).status_code
+            == 404
+        )
         pg_app.state.engine.dispose()
         app_engine.dispose()
         admin_engine.dispose()

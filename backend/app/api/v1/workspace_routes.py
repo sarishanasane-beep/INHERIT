@@ -1558,6 +1558,10 @@ def create_code_relationship(
 def get_code_map(
     organization_id: str,
     project_id: str,
+    q: str | None = None,
+    component_type: str | None = None,
+    verification_status: str | None = None,
+    repository_id: str | None = None,
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ) -> dict:
@@ -1578,6 +1582,33 @@ def get_code_map(
             CodeRelationship.project_id == project_id,
         )
     ).all()
+
+    needle = q.strip().lower() if q and q.strip() else ""
+    filtered_comps = []
+    for c in components:
+        if component_type and c.component_type != component_type:
+            continue
+        if verification_status and c.verification_status != verification_status:
+            continue
+        if repository_id and c.project_repository_id != repository_id:
+            continue
+        if needle and needle not in f"{c.name} {c.repo_path} {c.description} {c.component_type}".lower():
+            continue
+        filtered_comps.append(c)
+
+    visible_ids = {c.id for c in filtered_comps}
+    filtered_rels = [
+        r
+        for r in relationships
+        if (not (q or component_type or verification_status or repository_id))
+        or (r.source_component_id in visible_ids and r.target_component_id in visible_ids)
+    ]
+
+    from backend.app.services.github_sync_service import get_project_knowledge_risk_signals
+
+    risks = get_project_knowledge_risk_signals(
+        db=db, organization_id=organization_id, project_id=project_id
+    )
     return {
         "components": [
             {
@@ -1588,8 +1619,13 @@ def get_code_map(
                 "description": c.description,
                 "owner_user_id": c.owner_user_id,
                 "source_ref": c.source_ref,
+                "project_repository_id": c.project_repository_id,
+                "evidence_source_id": c.evidence_source_id,
+                "verification_status": c.verification_status,
+                "last_synced_at": c.last_synced_at,
+                "metadata": json.loads(c.metadata_json or "{}"),
             }
-            for c in components
+            for c in filtered_comps
         ],
         "relationships": [
             {
@@ -1598,12 +1634,17 @@ def get_code_map(
                 "target_component_id": r.target_component_id,
                 "relationship_type": r.relationship_type,
                 "evidence_source_id": r.evidence_source_id,
+                "project_repository_id": r.project_repository_id,
+                "confidence": r.confidence,
+                "verification_status": r.verification_status,
+                "evidence_detail": r.evidence_detail,
             }
-            for r in relationships
+            for r in filtered_rels
         ],
+        "knowledge_risks": risks,
         "limitations": [
-            "MVP Code Map reflects manually registered components and public repository metadata only.",
-            "No automated static AST dependency scan has been executed.",
+            "Code Map relationships derive strictly from manual registration or bounded static AST/import & path checks over synced public repository files.",
+            "No arbitrary repository code is executed; dynamic runtime call graphs require manual verification.",
         ],
     }
 
@@ -1621,32 +1662,19 @@ def connect_public_github_repo(
     )
     activate_tenant_context(db, organization_id)
 
-    normalized_url = validate_public_github_url(payload.repo_url)
-    project = get_scoped_or_404(db, Project, project_id, organization_id)
-    project.repository_url = normalized_url
+    from backend.app.services.github_sync_service import connect_project_github_repository
 
-    conn = IntegrationConnection(
+    repo, conn = connect_project_github_repository(
+        db=db,
         organization_id=organization_id,
         project_id=project_id,
-        provider="github_public",
-        repo_url=normalized_url,
+        actor_user_id=current_user.id,
+        repo_url=payload.repo_url,
         branch=payload.branch,
-        status="configured",
-    )
-    db.add(conn)
-    db.flush()
-    record_audit_log(
-        db,
-        organization_id,
-        current_user.id,
-        "integration.github_connected",
-        "integration_connection",
-        conn.id,
-        project_id=project_id,
-        metadata={"repo_url": normalized_url},
     )
     return {
         "id": conn.id,
+        "repository_id": repo.id,
         "provider": conn.provider,
         "repo_url": conn.repo_url,
         "branch": conn.branch,

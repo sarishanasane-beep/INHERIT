@@ -64,9 +64,21 @@ class Settings(BaseSettings):
     # Background worker polling interval (tune higher on cross-region managed DBs)
     worker_poll_interval_seconds: float = Field(default=2.0, ge=0.1, le=300.0)
     auto_dispatch_ingestion_in_api: bool = True
+    auto_dispatch_github_sync_in_api: bool = True
     max_parse_pages: int = Field(default=200, ge=1, le=2000)
     max_extracted_chars: int = Field(default=500_000, ge=1000, le=2_000_000)
     parse_timeout_seconds: float = Field(default=15.0, gt=0.0, le=120.0)
+
+    # Bounded public GitHub Contribution Intelligence sync controls
+    github_api_base_url: str = "https://api.github.com"
+    github_sync_max_commits: int = Field(default=20, ge=1, le=100)
+    github_sync_max_pulls: int = Field(default=15, ge=1, le=50)
+    github_sync_max_files_per_commit: int = Field(default=40, ge=1, le=200)
+    github_sync_max_diff_bytes_per_file: int = Field(default=8_192, ge=256, le=65_536)
+    github_sync_max_total_bytes: int = Field(default=512_000, ge=8_192, le=5_000_000)
+    github_sync_max_api_requests: int = Field(default=45, ge=5, le=200)
+    github_sync_max_duration_seconds: float = Field(default=20.0, gt=0.5, le=120.0)
+    github_sync_http_timeout_seconds: float = Field(default=10.0, gt=0.5, le=30.0)
 
     ai_provider_mode: Literal["mock", "dev_bharatcode"] = "mock"
     allow_dev_ai_provider: bool = False

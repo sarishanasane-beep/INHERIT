@@ -730,6 +730,75 @@ def get_assistant_citation_detail(
         if live_fact is None or live_fact.validation_status == "rejected":
             raise ForbiddenError("Cited knowledge record is rejected or no longer available.")
 
+    github_provenance_extra: dict | None = None
+    rec_type = matched_citation.get("record_type")
+    if rec_type in {"github_commit", "github_pull_request", "github_changed_file"}:
+        from backend.app.models.github import (
+            ProjectRepository,
+            RepositoryChangedFile,
+            RepositoryCommit,
+            RepositoryPullRequest,
+        )
+
+        gh_obj = None
+        if rec_type == "github_commit":
+            gh_obj = db.scalar(
+                select(RepositoryCommit).where(
+                    RepositoryCommit.organization_id == organization_id,
+                    RepositoryCommit.project_id == project_id,
+                    RepositoryCommit.id == record_id,
+                )
+            )
+            if gh_obj is not None:
+                github_provenance_extra = {
+                    "source_title": f"Commit {gh_obj.sha[:7]}: {gh_obj.title}",
+                    "source_content": f"{gh_obj.message}\nURL: {gh_obj.html_url}",
+                    "sha": gh_obj.sha,
+                    "html_url": gh_obj.html_url,
+                }
+        elif rec_type == "github_pull_request":
+            gh_obj = db.scalar(
+                select(RepositoryPullRequest).where(
+                    RepositoryPullRequest.organization_id == organization_id,
+                    RepositoryPullRequest.project_id == project_id,
+                    RepositoryPullRequest.id == record_id,
+                )
+            )
+            if gh_obj is not None:
+                github_provenance_extra = {
+                    "source_title": f"PR #{gh_obj.pr_number}: {gh_obj.title}",
+                    "source_content": f"State: {gh_obj.state}\n{gh_obj.description}",
+                    "pr_number": gh_obj.pr_number,
+                    "html_url": gh_obj.html_url,
+                }
+        elif rec_type == "github_changed_file":
+            gh_obj = db.scalar(
+                select(RepositoryChangedFile).where(
+                    RepositoryChangedFile.organization_id == organization_id,
+                    RepositoryChangedFile.project_id == project_id,
+                    RepositoryChangedFile.id == record_id,
+                )
+            )
+            if gh_obj is not None:
+                github_provenance_extra = {
+                    "source_title": f"Changed File: {gh_obj.file_path}",
+                    "source_content": gh_obj.diff_excerpt or matched_citation.get("excerpt"),
+                    "file_path": gh_obj.file_path,
+                }
+
+        if gh_obj is None:
+            raise ForbiddenError("Cited GitHub contribution record is no longer available.")
+        repo_check = db.scalar(
+            select(ProjectRepository).where(
+                ProjectRepository.organization_id == organization_id,
+                ProjectRepository.project_id == project_id,
+                ProjectRepository.id == gh_obj.project_repository_id,
+                ProjectRepository.archived_at.is_(None),
+            )
+        )
+        if repo_check is None or repo_check.connection_status == "disconnected":
+            raise ForbiddenError("Cited repository has been disconnected or archived.")
+
     if src_id:
         source_obj = db.scalar(
             select(SourceRecordModel).where(
@@ -775,7 +844,7 @@ def get_assistant_citation_detail(
             )
         )
 
-    return {
+    payload_out = {
         **matched_citation,
         "source_title": source_obj.title if source_obj else matched_citation.get("title"),
         "source_content": (source_obj.content[:2000] if source_obj else matched_citation.get("excerpt")),
@@ -786,6 +855,9 @@ def get_assistant_citation_detail(
         "start_char": chunk_obj.start_char if chunk_obj else None,
         "end_char": chunk_obj.end_char if chunk_obj else None,
     }
+    if github_provenance_extra:
+        payload_out.update(github_provenance_extra)
+    return payload_out
 
 
 @router.get("/assistant/diagnostics")

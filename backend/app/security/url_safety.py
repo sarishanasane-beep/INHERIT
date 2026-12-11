@@ -11,6 +11,7 @@ from urllib.parse import urlparse
 from backend.app.core.errors import ValidationDomainError
 
 _GITHUB_REPO_PATH_RE = re.compile(r"^/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+?)(?:\.git)?/?$")
+_ALLOWED_GITHUB_API_HOSTS = {"api.github.com"}
 
 
 def is_public_ip(raw_ip: str) -> bool:
@@ -99,3 +100,21 @@ def validate_public_github_url(raw_url: str) -> str:
         raise ValidationDomainError("Invalid repository owner or name.")
 
     return f"https://github.com/{owner}/{repo}"
+
+
+def validate_github_api_url(raw_url: str, *, allowed_hosts: set[str] | None = None) -> str:
+    """Validate an outbound or redirect GitHub API URL strictly against HTTPS & allowlisted hosts."""
+    if not raw_url or not raw_url.strip():
+        raise ValidationDomainError("GitHub API URL cannot be empty.")
+    parsed = urlparse(raw_url.strip())
+    if parsed.scheme.lower() != "https":
+        raise ValidationDomainError("Only HTTPS GitHub API URLs are permitted.")
+    if parsed.username or parsed.password:
+        raise ValidationDomainError("GitHub API URL must not embed credentials.")
+    if parsed.port not in (None, 443):
+        raise ValidationDomainError("Unexpected port in GitHub API URL.")
+    host = (parsed.hostname or "").lower()
+    hosts = allowed_hosts if allowed_hosts is not None else _ALLOWED_GITHUB_API_HOSTS
+    if host not in hosts:
+        raise ValidationDomainError(f"Unsupported GitHub API host '{host}'.")
+    return raw_url.strip()

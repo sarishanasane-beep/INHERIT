@@ -5,6 +5,7 @@ import {
   CheckSquare,
   FileText,
   GitBranch,
+  GitCommit,
   HelpCircle,
   Layers,
   LogOut,
@@ -17,6 +18,7 @@ import {
 import { useAuth } from "../features/auth/AuthContext";
 import { AssistantPanel } from "../features/workspace/AssistantPanel";
 import { DocumentsPanel } from "../features/workspace/DocumentsPanel";
+import { GithubIntelligencePanel } from "../features/workspace/GithubIntelligencePanel";
 import {
   CodeMapPanel,
   DecisionsPanel,
@@ -39,6 +41,7 @@ type TabId =
   | "documents"
   | "knowledge"
   | "assistant"
+  | "github"
   | "decisions"
   | "questions"
   | "code-map"
@@ -52,6 +55,7 @@ const TABS: { id: TabId; label: string; icon: typeof Layers }[] = [
   { id: "documents", label: "Documents", icon: FileText },
   { id: "knowledge", label: "Knowledge", icon: BookOpen },
   { id: "assistant", label: "AI Assistant", icon: MessageSquare },
+  { id: "github", label: "GitHub & Changes", icon: GitCommit },
   { id: "decisions", label: "Decisions", icon: ShieldAlert },
   { id: "questions", label: "Open Questions", icon: HelpCircle },
   { id: "code-map", label: "Code Map", icon: GitBranch },
@@ -475,6 +479,14 @@ export function WorkspacePage() {
             )}
             {activeTab === "questions" && (
               <QuestionsPanel
+                token={token}
+                baseProjectPath={baseProjectPath}
+                onError={setActionError}
+                onNotice={setActionNotice}
+              />
+            )}
+            {activeTab === "github" && (
+              <GithubIntelligencePanel
                 token={token}
                 baseProjectPath={baseProjectPath}
                 onError={setActionError}

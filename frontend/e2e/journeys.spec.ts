@@ -487,4 +487,60 @@ test.describe("INHERIT Core Continuity Journeys (A-F)", () => {
     );
     expect(citPrivResp.status()).toBe(403);
   });
+
+  test("Journey I: Public GitHub repo connect, sync, commit/file inspection, link confirmation, Code Map & Assistant citation", async ({
+    page,
+    request,
+  }) => {
+    const suffix = uid("ji");
+    const ws = await seedIsolatedWorkspace(request, suffix);
+
+    // Seed a target task to link with incoming GitHub activity
+    const tResp = await request.post(
+      `${BACKEND_URL}/organizations/${ws.orgId}/projects/${ws.projId}/tasks`,
+      {
+        headers: { Authorization: `Bearer ${ws.leadToken}` },
+        data: { title: `OIDC Token Rotation ${suffix}`, description: "Track auth_oidc.py rotation" },
+      }
+    );
+    expect(tResp.status()).toBe(201);
+
+    await signInUi(page, ws.leadEmail, `Lead ${suffix}`);
+    await navBtn(page, /github & changes/i).click();
+
+    // 1. Connect public GitHub repository
+    await page.getByLabel(/github repository url/i).fill("https://github.com/octocat-org/telemetry-core");
+    await page.getByRole("button", { name: /connect repository/i }).click();
+    await expect(page.getByText("octocat-org/telemetry-core")).toBeVisible();
+
+    // 2. Trigger synchronization (uses offline E2E MockTransport fixture in test env)
+    await page.getByRole("button", { name: /sync now/i }).click();
+    await expect(page.getByText(/Harden OIDC gateway token rotation/i)).toBeVisible();
+
+    // 3. Inspect commit & changed files
+    await page.getByRole("button", { name: /Harden OIDC gateway token rotation/i }).first().click();
+    await expect(page.getByText("backend/app/security/auth_oidc.py")).toBeVisible();
+    await expect(page.getByText("backend/migrations/versions/20261210_0009_oidc_rotation.py")).toBeVisible();
+
+    // 4. Confirm or suggest & confirm a relationship to the task
+    const confirmBtn = page.getByRole("button", { name: /confirm link/i }).first();
+    if ((await confirmBtn.count()) === 0) {
+      await page.getByLabel("Knowledge link target").selectOption({ label: `OIDC Token Rotation ${suffix} [to_do]` });
+      await page.getByRole("button", { name: /suggest link/i }).click();
+      await page.getByRole("button", { name: /confirm link/i }).first().click();
+    } else {
+      await confirmBtn.click();
+    }
+    await expect(page.getByText(/^confirmed$/i).first()).toBeVisible();
+
+    // 5. Inspect auto-generated Code Map node
+    await navBtn(page, /code map/i).click();
+    await expect(page.getByText("backend/app/security/auth_oidc.py").first()).toBeVisible();
+
+    // 6. Ask AI Assistant what changed & verify GitHub contribution citation
+    await navBtn(page, /ai assistant/i).click();
+    await page.getByPlaceholder(/ask a question/i).fill("What changed in auth_oidc and migration 0009 recently?");
+    await page.getByRole("button", { name: /^ask$/i }).click();
+    await expect(page.getByRole("button", { name: /\[github_/i }).first()).toBeVisible();
+  });
 });

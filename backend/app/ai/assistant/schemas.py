@@ -16,6 +16,7 @@ class QueryIntent(str, Enum):
     WORK_PROGRESS = "work_progress"
     OPEN_QUESTIONS_RISKS = "open_questions_risks"
     KNOWLEDGE_CONTINUITY = "knowledge_continuity"
+    GITHUB_CONTRIBUTION = "github_contribution"
     GENERAL_FACTUAL = "general_factual"
 
 

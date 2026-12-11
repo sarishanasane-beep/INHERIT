@@ -36,3 +36,11 @@
 - **No Existence Leakage:** Cross-organization or unauthorized resource lookups return `403` or `404` consistently without leaking whether records exist in another tenant.
 - **Pagination:** List endpoints accept `limit` (bounded, default 50, max 200) and `offset` (default 0) and return `{ "items": [...], "total": int, "limit": int, "offset": int }`.
 - **No Stack Traces or Secrets:** Unhandled exceptions return a sanitized `500` envelope with `request_id`.
+
+## 4. Prompt 15 — GitHub Contribution Intelligence & Code Map Endpoints
+
+- `/api/v1/organizations/{organization_id}/projects/{project_id}/github/...`:
+  - `GET /repositories`, `POST /repositories`, `DELETE /repositories/{repository_id}` (soft-archive / disconnect preserving knowledge history), `POST /repositories/{repository_id}/sync` (`202` idempotent queued/inline worker sync), `GET /repositories/{repository_id}/sync-runs`
+  - `GET /contributions`, `GET /contributions/commits/{commit_id}`, `GET /contributions/pull-requests/{pr_id}`
+  - `POST /links` (suggest link), `POST /links/{link_id}/review` (`confirm` / `reject` / `supersede` human review), `POST /contributions/{contribution_type}/{contribution_id}/interpret` (strictly unverified `ai_generated_interpretation`), `GET /risk-signals`
+- `GET /api/v1/organizations/{organization_id}/projects/{project_id}/code-map` accepts `q`, `component_type`, `verification_status`, and `repository_id` filters and returns enriched structural nodes, provenance edges, knowledge-risk signals, and explicit static-analysis limitations.

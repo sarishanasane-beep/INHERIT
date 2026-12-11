@@ -74,3 +74,18 @@ Executed via `backend/app/ai/evaluation.py::run_assistant_evaluation_benchmark` 
 24. `24_human_reviewed_correction_supersession`
 
 > **Notice:** Because this suite runs offline against `MockAIProvider`, it deterministically verifies retrieval filtering, tenant/privacy boundaries, evidence grounding, prompt-injection separation, idempotency, and fail-closed provider handling, while live LLM semantic quality remains pending real BharatCode API terms and evaluation.
+
+## 5. Prompt 15 — 20-Category GitHub Contribution Intelligence Benchmark
+Executed via `backend/app/ai/evaluation.py::run_github_contribution_evaluation_benchmark` and `backend/tests/test_github_contribution_intelligence.py` using mocked `httpx.MockTransport` GitHub REST responses and `MockAIProvider` (`total_cases=20`, `passed_cases=20`, `synthetic=True`, `semantic_support_proven=False`):
+
+- `parsing_accuracy`: `1.0`
+- `classification_accuracy`: `1.0`
+- `linking_suggestion_precision`: `1.0`
+- `provenance_validity_rate`: `1.0`
+- `duplicate_sync_prevented`: `true`
+- `cross_tenant_leakage_count`: `0`
+- `codemap_edge_validity_rate`: `1.0`
+- `assistant_citation_validity_rate`: `1.0`
+- `abstention_correctness_rate`: `1.0`
+
+See [GITHUB_INTELLIGENCE_EVALUATION.md](GITHUB_INTELLIGENCE_EVALUATION.md) for the complete 20-case breakdown, metrics, and synthetic limitations.

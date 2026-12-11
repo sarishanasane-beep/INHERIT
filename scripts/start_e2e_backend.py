@@ -29,6 +29,7 @@ def main() -> None:
     os.environ["AI_PROVIDER_MODE"] = "mock"
     os.environ["AUTH_PROVIDER_MODE"] = "dev_jwt"
     os.environ["AUTH_JWT_SECRET"] = "e2e-playwright-local-secret-key-32-bytes"
+    os.environ["INHERIT_E2E_GITHUB_FIXTURE"] = "1"
 
     from backend.app.core.config import get_settings
 

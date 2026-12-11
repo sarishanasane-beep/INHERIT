@@ -309,17 +309,26 @@ export function QuestionsPanel({ token, baseProjectPath, onError, onNotice }: Pr
 export function CodeMapPanel({ token, baseProjectPath, onError, onNotice }: Props) {
   const qc = useQueryClient();
   const [compName, setCompName] = useState("");
-  const [compType, setCompType] = useState<"service" | "module" | "api_route" | "model" | "worker">("service");
+  const [compType, setCompType] = useState<string>("service");
   const [compPath, setCompPath] = useState("");
   const [compOwner, setCompOwner] = useState("");
   const [sourceCompId, setSourceCompId] = useState("");
   const [targetCompId, setTargetCompId] = useState("");
-  const [relType, setRelType] = useState<"calls" | "depends_on" | "reads" | "writes" | "publishes">("calls");
+  const [relType, setRelType] = useState<string>("calls");
+  const [searchTerm, setSearchTerm] = useState("");
+  const [typeFilter, setTypeFilter] = useState("");
+  const [selectedCompId, setSelectedCompId] = useState("");
 
   const codeMapQuery = useQuery({
-    queryKey: ["codemap", baseProjectPath],
+    queryKey: ["codemap", baseProjectPath, searchTerm, typeFilter],
     enabled: Boolean(baseProjectPath),
-    queryFn: () => apiRequest<CodeMapData>(`${baseProjectPath}/code-map`, { token }),
+    queryFn: () => {
+      const params = new URLSearchParams();
+      if (searchTerm.trim()) params.set("q", searchTerm.trim());
+      if (typeFilter) params.set("component_type", typeFilter);
+      const qs = params.toString() ? `?${params.toString()}` : "";
+      return apiRequest<CodeMapData>(`${baseProjectPath}/code-map${qs}`, { token });
+    },
   });
 
   const membersQuery = useQuery({
@@ -397,14 +406,20 @@ export function CodeMapPanel({ token, baseProjectPath, onError, onNotice }: Prop
             <select
               aria-label="Component type"
               value={compType}
-              onChange={(e) => setCompType(e.target.value as typeof compType)}
+              onChange={(e) => setCompType(e.target.value)}
               className="rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs"
             >
               <option value="service">service</option>
               <option value="module">module</option>
               <option value="api_route">api_route</option>
+              <option value="api_endpoint">api_endpoint</option>
               <option value="model">model</option>
+              <option value="db_model">db_model</option>
+              <option value="db_migration">db_migration</option>
               <option value="worker">worker</option>
+              <option value="frontend_component">frontend_component</option>
+              <option value="test_suite">test_suite</option>
+              <option value="file">file</option>
             </select>
           </div>
           <div className="flex flex-wrap gap-2">
@@ -458,11 +473,16 @@ export function CodeMapPanel({ token, baseProjectPath, onError, onNotice }: Prop
             <select
               aria-label="Relationship type"
               value={relType}
-              onChange={(e) => setRelType(e.target.value as typeof relType)}
+              onChange={(e) => setRelType(e.target.value)}
               className="rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs"
             >
               <option value="calls">calls</option>
               <option value="depends_on">depends_on</option>
+              <option value="imports">imports</option>
+              <option value="implements">implements</option>
+              <option value="tested_by">tested_by</option>
+              <option value="documented_by">documented_by</option>
+              <option value="decided_by">decided_by</option>
               <option value="reads">reads</option>
               <option value="writes">writes</option>
               <option value="publishes">publishes</option>
@@ -491,6 +511,34 @@ export function CodeMapPanel({ token, baseProjectPath, onError, onNotice }: Prop
         </form>
       </div>
 
+      <div className="flex flex-wrap items-center gap-2 rounded-xl border border-slate-200 bg-white p-3">
+        <input
+          aria-label="Search Code Map"
+          placeholder="Search components, paths, or descriptions..."
+          value={searchTerm}
+          onChange={(e) => setSearchTerm(e.target.value)}
+          className="min-w-56 flex-1 rounded-lg border border-slate-300 px-3 py-1.5 text-xs"
+        />
+        <select
+          aria-label="Filter Code Map type"
+          value={typeFilter}
+          onChange={(e) => setTypeFilter(e.target.value)}
+          className="rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs"
+        >
+          <option value="">All node types</option>
+          <option value="repository">repository</option>
+          <option value="directory">directory</option>
+          <option value="file">file</option>
+          <option value="api_endpoint">api_endpoint</option>
+          <option value="db_model">db_model</option>
+          <option value="db_migration">db_migration</option>
+          <option value="worker">worker</option>
+          <option value="frontend_component">frontend_component</option>
+          <option value="test_suite">test_suite</option>
+          <option value="service">service</option>
+        </select>
+      </div>
+
       {codeMapQuery.data?.limitations.map((lim) => (
         <p key={lim} className="rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-xs text-slate-600">
           Note: {lim}
@@ -498,34 +546,64 @@ export function CodeMapPanel({ token, baseProjectPath, onError, onNotice }: Prop
       ))}
 
       <div className="grid gap-3 md:grid-cols-2">
-        {components.map((c) => (
-          <div key={c.id} className="rounded-xl border border-slate-200 bg-white p-4">
-            <div className="flex items-center justify-between">
-              <div className="text-sm font-semibold text-slate-900">{c.name}</div>
-              <StatusBadge value={c.component_type} />
-            </div>
-            <div className="mt-1 font-mono text-xs text-slate-600">{c.repo_path || "(no path)"}</div>
-            {c.description && <p className="mt-1 text-xs text-slate-500">{c.description}</p>}
-            {c.owner_user_id && (
-              <div className="mt-1 text-[11px] text-slate-500">
-                Owner: {membersById.get(c.owner_user_id)?.display_name ?? c.owner_user_id}
+        {components.map((c) => {
+          const selected = selectedCompId === c.id;
+          return (
+            <div
+              key={c.id}
+              onClick={() => setSelectedCompId(selected ? "" : c.id)}
+              className={`cursor-pointer rounded-xl border p-4 transition ${
+                selected ? "border-slate-900 bg-slate-50" : "border-slate-200 bg-white hover:bg-slate-50"
+              }`}
+            >
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="text-sm font-semibold text-slate-900">{c.name}</div>
+                <div className="flex items-center gap-1">
+                  {c.verification_status && <StatusBadge value={c.verification_status} />}
+                  <StatusBadge value={c.component_type} />
+                </div>
               </div>
-            )}
-          </div>
-        ))}
+              <div className="mt-1 font-mono text-xs text-slate-600">{c.repo_path || "(no path)"}</div>
+              {c.description && <p className="mt-1 text-xs text-slate-500">{c.description}</p>}
+              {c.owner_user_id && (
+                <div className="mt-1 text-[11px] text-slate-500">
+                  Owner: {membersById.get(c.owner_user_id)?.display_name ?? c.owner_user_id}
+                </div>
+              )}
+              {selected && (
+                <div className="mt-2 space-y-1 border-t border-slate-200 pt-2 text-[11px] text-slate-600">
+                  {c.last_synced_at && (
+                    <div>Last updated: {new Date(c.last_synced_at).toLocaleString()}</div>
+                  )}
+                  {(c.metadata?.static_imports?.length ?? 0) > 0 && (
+                    <div>
+                      Static imports: <span className="font-mono">{c.metadata?.static_imports?.join(", ")}</span>
+                    </div>
+                  )}
+                  <div>
+                    Docs / Decision coverage:{" "}
+                    {c.metadata?.has_doc_or_decision_link ? "Linked" : "No linked docs/decisions yet"}
+                  </div>
+                </div>
+              )}
+            </div>
+          );
+        })}
       </div>
 
       {relationships.length > 0 && (
         <div className="rounded-xl border border-slate-200 bg-white p-4">
           <h3 className="text-xs font-semibold uppercase tracking-wide text-slate-500">
-            Component Relationships
+            Component Relationships ({relationships.length})
           </h3>
           <ul className="mt-2 space-y-1 text-xs text-slate-700">
             {relationships.map((r) => (
-              <li key={r.id}>
+              <li key={r.id} className="flex flex-wrap items-center gap-1.5">
                 <strong>{compById.get(r.source_component_id)?.name ?? r.source_component_id}</strong>{" "}
                 &mdash;[{r.relationship_type}]&rarr;{" "}
                 <strong>{compById.get(r.target_component_id)?.name ?? r.target_component_id}</strong>
+                {r.verification_status && <StatusBadge value={r.verification_status} />}
+                {r.evidence_detail && <span className="text-[11px] text-slate-500">({r.evidence_detail})</span>}
               </li>
             ))}
           </ul>
