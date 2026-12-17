@@ -9,6 +9,7 @@ license agreement.
 from __future__ import annotations
 
 import json
+import re
 import time
 from collections.abc import AsyncIterator
 from typing import TypeVar
@@ -26,6 +27,25 @@ from backend.app.ai.providers.base import (
 from backend.app.core.config import Settings
 
 SchemaT = TypeVar("SchemaT", bound=BaseModel)
+
+_FENCED_JSON_RE = re.compile(
+    r"^\s*```(?:json)?\s*\n?(.*?)\n?\s*```\s*$",
+    re.DOTALL | re.IGNORECASE,
+)
+
+
+def extract_valid_json_payload(raw_text: str) -> object:
+    """Parse raw JSON or a single fenced JSON block without inventing missing fields."""
+    stripped = raw_text.strip()
+    if not stripped:
+        raise json.JSONDecodeError("Empty response content", raw_text, 0)
+    try:
+        return json.loads(stripped)
+    except json.JSONDecodeError:
+        fenced = _FENCED_JSON_RE.match(stripped)
+        if fenced:
+            return json.loads(fenced.group(1).strip())
+        raise
 
 
 class BharatCodeDevProvider(AIProvider):
@@ -71,6 +91,8 @@ class BharatCodeDevProvider(AIProvider):
         }
         if request.max_tokens is not None:
             body["max_tokens"] = request.max_tokens
+        if request.json_mode:
+            body["response_format"] = {"type": "json_object"}
 
         last_error: Exception | None = None
         for attempt in range(2):
@@ -83,22 +105,48 @@ class BharatCodeDevProvider(AIProvider):
                 last_error = exc
                 continue
 
+            req_id = resp.headers.get("x-request-id")
+            req_id_suffix = f" [request_id={req_id}]" if req_id else ""
+            if resp.status_code == 400 and "response_format" in body and attempt == 0:
+                body.pop("response_format", None)
+                continue
             if resp.status_code in {429, 502, 503, 504} and attempt == 0:
                 continue
             if resp.status_code in {401, 403}:
-                raise AIProviderError("AI provider authentication failed.")
+                raise AIProviderError(f"AI provider authentication failed.{req_id_suffix}")
+            if resp.status_code == 410:
+                raise AIProviderError(f"AI provider model retired (HTTP 410 retired_model).{req_id_suffix}")
             if resp.status_code == 429:
-                raise AIProviderError("AI provider rate limit exceeded.")
+                raise AIProviderError(f"AI provider rate limit exceeded.{req_id_suffix}")
             if resp.status_code >= 400:
-                raise AIProviderError(f"AI provider error (HTTP {resp.status_code}).")
+                raise AIProviderError(f"AI provider error (HTTP {resp.status_code}).{req_id_suffix}")
 
             try:
                 data = resp.json()
+                if isinstance(data, dict) and data.get("error"):
+                    raise AIProviderError(f"AI provider returned an error response.{req_id_suffix}")
                 choice = data["choices"][0]
-                content = str(choice["message"]["content"])
+                message = choice["message"]
+                finish_reason = choice.get("finish_reason")
+                tool_calls = message.get("tool_calls")
+                raw_content = message.get("content")
+                content = "" if raw_content is None else str(raw_content)
                 usage = data.get("usage") or {}
+            except AIProviderError:
+                raise
             except (ValueError, KeyError, IndexError, TypeError) as exc:
-                raise AIProviderError("Malformed AI provider response payload.") from exc
+                raise AIProviderError(f"Malformed AI provider response payload.{req_id_suffix}") from exc
+
+            if tool_calls and not content.strip():
+                raise AIProviderError(
+                    f"AI provider returned incomplete tool calls without content.{req_id_suffix}"
+                )
+            if not content.strip():
+                if finish_reason == "length":
+                    raise AIProviderError(
+                        f"AI provider output budget exhausted (finish_reason=length).{req_id_suffix}"
+                    )
+                raise AIProviderError(f"AI provider returned empty output.{req_id_suffix}")
 
             return AIResponse(
                 content=content,
@@ -108,7 +156,8 @@ class BharatCodeDevProvider(AIProvider):
                 input_tokens=usage.get("prompt_tokens"),
                 output_tokens=usage.get("completion_tokens"),
                 latency_ms=latency_ms,
-                finish_reason=choice.get("finish_reason"),
+                finish_reason=finish_reason,
+                request_id=req_id,
             )
 
         raise AIProviderError(
@@ -123,14 +172,39 @@ class BharatCodeDevProvider(AIProvider):
         request: AIRequest,
         schema: type[SchemaT],
     ) -> SchemaT:
+        structured_req = request.model_copy(
+            update={
+                "json_mode": True,
+                "max_tokens": request.max_tokens or 2048,
+            }
+        )
+        last_failure_reason = "AI provider failed to return valid structured output."
         for _ in range(2):
-            response = await self._post_chat(request)
+            response = await self._post_chat(structured_req)
+            req_id_suffix = f" [request_id={response.request_id}]" if response.request_id else ""
+            if response.finish_reason == "length":
+                raise AIProviderError(
+                    f"AI provider output budget exhausted (finish_reason=length).{req_id_suffix}"
+                )
             try:
-                raw = json.loads(response.content)
+                raw = extract_valid_json_payload(response.content)
                 return schema.model_validate(raw)
-            except (json.JSONDecodeError, ValidationError):
+            except json.JSONDecodeError:
+                last_failure_reason = (
+                    f"AI provider failed to return valid structured output (malformed JSON).{req_id_suffix}"
+                )
                 continue
-        raise AIProviderError("AI provider failed to return valid structured output.")
+            except ValidationError as exc:
+                failed_fields = ", ".join(
+                    str(err["loc"][0]) if err.get("loc") else "root"
+                    for err in exc.errors()[:5]
+                )
+                last_failure_reason = (
+                    f"AI provider failed to return valid structured output "
+                    f"(fields: {failed_fields}).{req_id_suffix}"
+                )
+                continue
+        raise AIProviderError(last_failure_reason)
 
     async def generate_stream(self, request: AIRequest) -> AsyncIterator[str]:
         response = await self.generate(request)

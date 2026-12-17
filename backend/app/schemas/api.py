@@ -398,7 +398,21 @@ class AssistantAskRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
     question: str = Field(..., min_length=1, max_length=4000)
     conversation_id: str | None = None
+    mode: Literal["general", "project_intelligence"] | None = None
     idempotency_key: str | None = Field(default=None, max_length=128)
+
+
+class AssistantConversationUpdateRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    title: str = Field(..., min_length=1, max_length=300)
+
+    @field_validator("title")
+    @classmethod
+    def _non_blank_title(cls, value: str) -> str:
+        cleaned = value.strip()
+        if not cleaned:
+            raise ValueError("title cannot be blank.")
+        return cleaned
 
 
 class CodeComponentCreate(BaseModel):

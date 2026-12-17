@@ -273,17 +273,17 @@ test.describe("INHERIT Core Continuity Journeys (A-F)", () => {
 
     // Grounded question -> renders cited source + Share to Project
     await page.getByPlaceholder(/ask a question/i).fill("What batch size limit does replay worker use?");
-    await page.getByRole("button", { name: /^ask$/i }).click();
+    await page.getByRole("button", { name: /^send$/i }).click();
     await expect(page.getByText(new RegExp(`Batch Contract ${suffix}`, "i")).first()).toBeVisible();
     await page.getByRole("button", { name: /share to project/i }).first().click();
     await expect(page.getByRole("status")).toContainText(/shared to project continuity feed/i);
 
     // Unanswerable question -> abstention behavior without fabricated entities
-    await page.getByRole("button", { name: /new thread/i }).click();
+    await page.getByRole("button", { name: /new chat/i }).first().click();
     await page
       .getByPlaceholder(/ask a question/i)
       .fill("What is the Kubernetes root SSH password and CEO home phone number?");
-    await page.getByRole("button", { name: /^ask$/i }).click();
+    await page.getByRole("button", { name: /^send$/i }).click();
     await expect(page.getByText(/insufficient evidence|cannot find|no matching evidence/i).first()).toBeVisible();
   });
 
@@ -443,7 +443,7 @@ test.describe("INHERIT Core Continuity Journeys (A-F)", () => {
     // 1. Supported question -> grounded answer with valid citation + expandable provenance
     const textarea = page.getByPlaceholder(/ask a question/i);
     await textarea.fill("How does ZeroDrop gateway enforce headers on port 9443?");
-    await page.getByRole("button", { name: /^ask$/i }).click();
+    await page.getByRole("button", { name: /^send$/i }).click();
 
     await expect(page.getByText(/supported by project evidence/i).first()).toBeVisible();
     const citeChip = page.getByRole("button", { name: new RegExp(`ZeroDrop Gateway ${suffix}`, "i") }).first();
@@ -454,7 +454,7 @@ test.describe("INHERIT Core Continuity Journeys (A-F)", () => {
 
     // 2. Unsupported question -> explicit abstention
     await textarea.fill("What is the secret submarine nuclear sonar passcode?");
-    await page.getByRole("button", { name: /^ask$/i }).click();
+    await page.getByRole("button", { name: /^send$/i }).click();
     await expect(page.getByText(/insufficient evidence/i).first()).toBeVisible();
 
     // Capture created private conversation ID before reload
@@ -540,7 +540,7 @@ test.describe("INHERIT Core Continuity Journeys (A-F)", () => {
     // 6. Ask AI Assistant what changed & verify GitHub contribution citation
     await navBtn(page, /ai assistant/i).click();
     await page.getByPlaceholder(/ask a question/i).fill("What changed in auth_oidc and migration 0009 recently?");
-    await page.getByRole("button", { name: /^ask$/i }).click();
+    await page.getByRole("button", { name: /^send$/i }).click();
     await expect(page.getByRole("button", { name: /\[github_/i }).first()).toBeVisible();
   });
 

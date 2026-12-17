@@ -42,6 +42,7 @@ from backend.app.models.tenancy import ProjectMember, User
 from backend.app.repositories.tenant import get_scoped_or_404
 from backend.app.schemas.api import (
     AssistantAskRequest,
+    AssistantConversationUpdateRequest,
     DerivedInterpretationCreate,
     HandoverAcknowledgeCreate,
     HandoverApprovalCreate,
@@ -606,7 +607,7 @@ def list_private_assistant_conversations(
             Conversation.visibility == "private_ai",
             Conversation.owner_user_id == current_user.id,
         )
-        .order_by(Conversation.created_at.desc())
+        .order_by(Conversation.updated_at.desc(), Conversation.created_at.desc())
     ).all()
     return [
         {
@@ -615,11 +616,70 @@ def list_private_assistant_conversations(
             "project_id": c.project_id,
             "title": c.title,
             "visibility": c.visibility,
+            "mode": c.mode,
             "owner_user_id": c.owner_user_id,
             "created_at": c.created_at,
+            "updated_at": c.updated_at,
         }
         for c in convos
     ]
+
+
+@router.patch("/assistant/conversations/{conversation_id}")
+def rename_private_assistant_conversation(
+    organization_id: str,
+    project_id: str,
+    conversation_id: str,
+    payload: AssistantConversationUpdateRequest,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> dict:
+    """Rename the current user's private AI conversation."""
+    require_project_member(
+        db, organization_id, project_id, current_user, allowed_roles=PROJECT_WRITE_ROLES
+    )
+    activate_tenant_context(db, organization_id)
+    convo = get_scoped_or_404(
+        db, Conversation, conversation_id, organization_id, project_id, "Conversation not found."
+    )
+    if convo.visibility != "private_ai" or convo.owner_user_id != current_user.id:
+        raise NotFoundError("Conversation not found.")
+    convo.title = payload.title
+    convo.updated_at = utc_now()
+    db.flush()
+    return {
+        "id": convo.id,
+        "organization_id": convo.organization_id,
+        "project_id": convo.project_id,
+        "title": convo.title,
+        "visibility": convo.visibility,
+        "mode": convo.mode,
+        "owner_user_id": convo.owner_user_id,
+        "created_at": convo.created_at,
+        "updated_at": convo.updated_at,
+    }
+
+
+@router.delete("/assistant/conversations/{conversation_id}", status_code=204)
+def delete_private_assistant_conversation(
+    organization_id: str,
+    project_id: str,
+    conversation_id: str,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> None:
+    """Delete the current user's private AI conversation."""
+    require_project_member(
+        db, organization_id, project_id, current_user, allowed_roles=PROJECT_WRITE_ROLES
+    )
+    activate_tenant_context(db, organization_id)
+    convo = get_scoped_or_404(
+        db, Conversation, conversation_id, organization_id, project_id, "Conversation not found."
+    )
+    if convo.visibility != "private_ai" or convo.owner_user_id != current_user.id:
+        raise NotFoundError("Conversation not found.")
+    db.delete(convo)
+    db.flush()
 
 
 @router.post("/assistant/ask", status_code=201)
@@ -653,11 +713,13 @@ async def ask_assistant(
             user_id=current_user.id,
             question=payload.question,
             conversation_id=payload.conversation_id,
+            mode=payload.mode,
             idempotency_key=clean_idem,
         )
         response: dict = {
             "conversation_id": turn.conversation.id,
             "visibility": turn.conversation.visibility,
+            "mode": turn.conversation.mode,
             "message_id": turn.assistant_message.id,
             "answer": turn.assistant_message.content,
             "uncertainty_note": turn.assistant_message.uncertainty_note,
@@ -973,6 +1035,10 @@ def share_assistant_message_to_project(
     )
     if convo.owner_user_id != current_user.id:
         raise ForbiddenError("Only the conversation owner may share a private AI message.")
+    if getattr(convo, "mode", "project_intelligence") == "general":
+        raise ValidationDomainError(
+            "General AI messages cannot be shared to the verified project continuity ledger."
+        )
 
     msg.shared_to_project = True
     src = SourceRecordModel(

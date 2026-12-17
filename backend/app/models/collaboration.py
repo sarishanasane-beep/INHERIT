@@ -112,6 +112,9 @@ class Conversation(Base, UUIDPrimaryKeyMixin, TimestampMixin, OrganizationOwnedM
     visibility: Mapped[str] = mapped_column(
         String(32), default="project_shared", nullable=False
     )  # project_shared | private_ai
+    mode: Mapped[str] = mapped_column(
+        String(32), default="project_intelligence", server_default="project_intelligence", nullable=False
+    )  # general | project_intelligence
     owner_user_id: Mapped[str] = mapped_column(
         String(36), ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True
     )

@@ -87,6 +87,27 @@ class MockAIProvider(AIProvider):
     model_name = "mock-grounded-v1"
 
     async def generate(self, request: AIRequest) -> AIResponse:
+        if request.operation_type == "general_assistant":
+            q_match = _QUESTION_BLOCK_RE.search(request.user_prompt)
+            q_text = q_match.group(1).strip() if q_match else request.user_prompt.strip()
+            has_history = "<conversation_history>\n<empty />" not in request.user_prompt
+            prefix = "Following up on our conversation: " if has_history else ""
+            content = (
+                f"{prefix}Here is a general response to your question about **{q_text[:120]}**:\n\n"
+                "- This answer is generated in **General AI** mode without accessing private project records.\n"
+                "- Switch to **Project Intelligence** mode if you want answers grounded in uploaded project documents and decisions."
+            )
+            return AIResponse(
+                content=content,
+                provider=self.provider_name,
+                model=self.model_name,
+                prompt_version=request.prompt_version,
+                input_tokens=max(1, len(request.user_prompt) // 4),
+                output_tokens=max(1, len(content) // 4),
+                latency_ms=1.0,
+                finish_reason="stop",
+            )
+
         context_match = _CONTEXT_BLOCK_RE.search(request.user_prompt)
         context_text = context_match.group(1).strip() if context_match else ""
         if not context_text or context_text == "<empty />":

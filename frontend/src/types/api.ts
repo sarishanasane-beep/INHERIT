@@ -248,8 +248,10 @@ export interface ConversationItem {
   project_id: string;
   title: string;
   visibility: string;
+  mode?: "general" | "project_intelligence";
   owner_user_id: string;
   created_at: string;
+  updated_at?: string;
 }
 
 export interface AssistantCitation {

@@ -22,15 +22,23 @@ from backend.app.ai.assistant.schemas import (
     AssistantClaimItem,
     AssistantStructuredAnswer,
     EvidencePack,
+    QueryIntent,
     RetrievalDiagnostics,
+    RetrievalPlan,
     SupportClassification,
 )
 from backend.app.ai.assistant.validator import build_uncertainty_note, validate_assistant_answer
-from backend.app.ai.prompts.templates import ASSISTANT_PROMPT_VERSION, build_assistant_prompt
+from backend.app.ai.prompts.templates import (
+    ASSISTANT_PROMPT_VERSION,
+    GENERAL_ASSISTANT_PROMPT_VERSION,
+    build_assistant_prompt,
+    build_general_assistant_prompt,
+)
 from backend.app.ai.providers.base import AIProvider, AIProviderError, AIRequest
 from backend.app.ai.retrieval.keyword_search import RetrievalHit
-from backend.app.core.errors import AppError, NotFoundError
+from backend.app.core.errors import AppError, NotFoundError, ValidationDomainError
 from backend.app.core.metrics import metrics_registry
+from backend.app.db.base import utc_now
 from backend.app.models.collaboration import Conversation, Message
 from backend.app.models.operations import AIUsageRecord
 from backend.app.models.tenancy import Organization
@@ -55,6 +63,8 @@ class AssistantTurnResult:
     model: str
     prompt_version: str
     diagnostics: RetrievalDiagnostics
+    mode: str = "project_intelligence"
+    request_id: str | None = None
     idempotent_replay: bool = False
 
 
@@ -274,6 +284,8 @@ def _find_replayed_turn(
         model=str(meta.get("model", getattr(provider, "model_name", "unknown"))),
         prompt_version=str(meta.get("prompt_version", ASSISTANT_PROMPT_VERSION)),
         diagnostics=RetrievalDiagnostics.model_validate(diag_data),
+        mode=str(meta.get("mode") or getattr(replay_convo, "mode", "project_intelligence")),
+        request_id=meta.get("request_id"),
         idempotent_replay=True,
     )
 
@@ -286,12 +298,15 @@ async def orchestrate_project_assistant(
     user_id: str,
     question: str,
     conversation_id: str | None = None,
+    mode: str | None = None,
     idempotency_key: str | None = None,
     allowed_record_types: set[str] | None = None,
     allowed_handover_version_ids: set[str] | None = None,
 ) -> AssistantTurnResult:
-    """Execute the full evidence-grounded assistant turn cleanly and deterministically."""
+    """Execute an assistant turn in either General AI or Project Intelligence mode."""
     clean_idem = idempotency_key.strip()[:128] if idempotency_key and idempotency_key.strip() else None
+    if mode is not None and mode not in {"general", "project_intelligence"}:
+        raise ValidationDomainError("Unsupported assistant mode.")
 
     # 1. Request idempotency replay before charging budget or re-invoking AI provider
     if clean_idem:
@@ -310,19 +325,26 @@ async def orchestrate_project_assistant(
     # 2. Enforce budget before generation
     check_org_ai_budget(db, organization_id)
 
-    # 3. Validate conversation access & strict private_ai ownership
+    # 3. Validate conversation access, mode consistency & strict private_ai ownership
     if conversation_id is not None:
         convo = get_scoped_or_404(
             db, Conversation, conversation_id, organization_id, project_id, "Conversation not found."
         )
         if convo.visibility == "private_ai" and convo.owner_user_id != user_id:
             raise NotFoundError("Conversation not found.")
+        effective_mode = getattr(convo, "mode", "project_intelligence") or "project_intelligence"
+        if mode is not None and mode != effective_mode:
+            raise ValidationDomainError(
+                "Conversation mode cannot be switched mid-thread. Start a new chat to use another mode."
+            )
     else:
+        effective_mode = mode or "project_intelligence"
         convo = Conversation(
             organization_id=organization_id,
             project_id=project_id,
             title=question.strip()[:80],
             visibility="private_ai",
+            mode=effective_mode,
             owner_user_id=user_id,
         )
         db.add(convo)
@@ -341,69 +363,43 @@ async def orchestrate_project_assistant(
     )
     history_turns = [(m.role, m.content) for m in prior_messages]
 
-    # 4. Plan & build bounded EvidencePack
-    plan = build_retrieval_plan(question)
-    pack = build_evidence_pack(
-        db=db,
-        organization_id=organization_id,
-        project_id=project_id,
-        user_id=user_id,
-        query=question,
-        plan=plan,
-        allowed_record_types=allowed_record_types,
-        allowed_handover_version_ids=allowed_handover_version_ids,
-    )
-
     provider_name = getattr(provider, "provider_name", "unknown")
     model_name = getattr(provider, "model_name", "unknown")
+    used_prompt_version = ASSISTANT_PROMPT_VERSION
+    used_operation_type = "assistant_query"
+    request_id: str | None = None
 
-    if not pack.items:
-        validated = AssistantStructuredAnswer(
-            answer=(
-                "Insufficient evidence: No permitted project sources matched this question. "
-                "Try uploading a project document or recording a decision, task, or open question first."
+    if effective_mode == "general":
+        # General AI mode: strictly isolated from project records/EvidencePack.
+        pack = EvidencePack(
+            organization_id=organization_id,
+            project_id=project_id,
+            plan=RetrievalPlan(
+                raw_query=question.strip(),
+                normalized_query=question.strip(),
+                intent=QueryIntent.GENERAL_FACTUAL,
             ),
-            claims=[
-                AssistantClaimItem(
-                    claim_text="Insufficient permitted project evidence to answer this question.",
-                    support_classification=SupportClassification.INSUFFICIENT_EVIDENCE,
-                    evidence_ids=[],
-                    citation_record_ids=[],
-                    semantic_support_assessed=False,
-                )
-            ],
-            cited_evidence_ids=[],
-            uncertainty_classification=SupportClassification.INSUFFICIENT_EVIDENCE,
-            abstained=True,
-            abstention_reason="No permitted project sources matched the query.",
-            follow_up_questions=[],
+            max_chars=6000,
+            has_missing_evidence=False,
         )
-        citations: list[AssistantCitationRecord] = []
-        rejected_ids: list[str] = []
-        diagnostics = _build_diagnostics(pack)
-        used_provider = "deterministic_abstention"
-        used_model = "none"
-        latency_ms = 0.0
-        in_toks = 0
-        out_toks = 0
-        usage_status = "abstained"
-    else:
-        evidence_blocks, history_blocks = assemble_evidence_context(pack, history_turns=history_turns)
-        sys_prompt, usr_prompt = build_assistant_prompt(
-            plan.normalized_query,
-            evidence_blocks,
+        history_blocks = [f"{role}: {content[:1200]}" for role, content in history_turns[-10:]]
+        sys_prompt, usr_prompt = build_general_assistant_prompt(
+            question.strip(),
             history_blocks=history_blocks,
-            intent=plan.intent.value,
         )
+        used_prompt_version = GENERAL_ASSISTANT_PROMPT_VERSION
+        used_operation_type = "general_assistant"
         req = AIRequest(
             system_prompt=sys_prompt,
             user_prompt=usr_prompt,
-            prompt_version=ASSISTANT_PROMPT_VERSION,
-            operation_type="assistant_query",
+            temperature=0.4,
+            max_tokens=2048,
+            prompt_version=used_prompt_version,
+            operation_type=used_operation_type,
         )
         start = time.perf_counter()
         try:
-            raw_answer = await provider.generate_structured(req, AssistantStructuredAnswer)
+            gen_resp = await provider.generate(req)
         except AIProviderError as exc:
             record_assistant_usage(
                 db,
@@ -413,36 +409,148 @@ async def orchestrate_project_assistant(
                 conversation_id=convo.id,
                 provider=provider_name,
                 model=model_name,
-                prompt_version=ASSISTANT_PROMPT_VERSION,
-                operation_type="assistant_query",
+                prompt_version=used_prompt_version,
+                operation_type=used_operation_type,
                 input_tokens=0,
                 output_tokens=0,
                 latency_ms=(time.perf_counter() - start) * 1000.0,
                 status="failed",
                 error_category=type(exc).__name__,
             )
-            raise AppError("ai_unavailable", "AI assistant could not generate a validated response.", status_code=503) from exc
+            raise AppError(
+                "ai_unavailable",
+                "AI assistant could not generate a response right now. Please try again.",
+                status_code=503,
+            ) from exc
 
-        latency_ms = (time.perf_counter() - start) * 1000.0
-        validated, citations, rejected_ids = validate_assistant_answer(
-            raw_answer,
-            pack,
+        latency_ms = gen_resp.latency_ms if gen_resp.latency_ms is not None else (time.perf_counter() - start) * 1000.0
+        answer_text = gen_resp.content.strip()
+        if not answer_text:
+            raise AppError(
+                "ai_unavailable",
+                "AI assistant returned an empty response. Please try again.",
+                status_code=503,
+            )
+        validated = AssistantStructuredAnswer(
+            answer=answer_text,
+            claims=[],
+            cited_evidence_ids=[],
+            uncertainty_classification=SupportClassification.AI_GENERATED_INTERPRETATION,
+            abstained=False,
+            abstention_reason=None,
+            follow_up_questions=[],
+        )
+        citations = []
+        rejected_ids = []
+        diagnostics = _build_diagnostics(pack)
+        used_provider = gen_resp.provider or provider_name
+        used_model = gen_resp.model or model_name
+        request_id = gen_resp.request_id
+        in_toks = gen_resp.input_tokens if gen_resp.input_tokens is not None else max(1, len(usr_prompt) // 4)
+        out_toks = gen_resp.output_tokens if gen_resp.output_tokens is not None else max(1, len(answer_text) // 4)
+        usage_status = "succeeded"
+        uncertainty_label = "General AI response"
+        uncertainty_note = None
+    else:
+        # 4. Plan & build bounded EvidencePack for Project Intelligence mode
+        plan = build_retrieval_plan(question)
+        pack = build_evidence_pack(
+            db=db,
             organization_id=organization_id,
             project_id=project_id,
+            user_id=user_id,
+            query=question,
+            plan=plan,
+            allowed_record_types=allowed_record_types,
+            allowed_handover_version_ids=allowed_handover_version_ids,
         )
-        diagnostics = _build_diagnostics(pack, rejected_citation_ids=rejected_ids)
-        used_provider = provider_name
-        used_model = model_name
-        in_toks = max(1, len(usr_prompt) // 4)
-        out_toks = max(1, len(validated.model_dump_json()) // 4)
-        usage_status = "abstained" if validated.abstained else "succeeded"
 
-    uncertainty_label = UNCERTAINTY_DESCRIPTIONS[validated.uncertainty_classification]
-    uncertainty_note = build_uncertainty_note(
-        validated.uncertainty_classification,
-        rejected_count=len(rejected_ids),
-        has_superseded=pack.has_superseded_history,
-    )
+        if not pack.items:
+            validated = AssistantStructuredAnswer(
+                answer=(
+                    "Insufficient evidence: No permitted project sources matched this question. "
+                    "Try uploading a project document or recording a decision, task, or open question first."
+                ),
+                claims=[
+                    AssistantClaimItem(
+                        claim_text="Insufficient permitted project evidence to answer this question.",
+                        support_classification=SupportClassification.INSUFFICIENT_EVIDENCE,
+                        evidence_ids=[],
+                        citation_record_ids=[],
+                        semantic_support_assessed=False,
+                    )
+                ],
+                cited_evidence_ids=[],
+                uncertainty_classification=SupportClassification.INSUFFICIENT_EVIDENCE,
+                abstained=True,
+                abstention_reason="No permitted project sources matched the query.",
+                follow_up_questions=[],
+            )
+            citations = []
+            rejected_ids = []
+            diagnostics = _build_diagnostics(pack)
+            used_provider = "deterministic_abstention"
+            used_model = "none"
+            latency_ms = 0.0
+            in_toks = 0
+            out_toks = 0
+            usage_status = "abstained"
+        else:
+            evidence_blocks, history_blocks = assemble_evidence_context(pack, history_turns=history_turns)
+            sys_prompt, usr_prompt = build_assistant_prompt(
+                plan.normalized_query,
+                evidence_blocks,
+                history_blocks=history_blocks,
+                intent=plan.intent.value,
+            )
+            req = AIRequest(
+                system_prompt=sys_prompt,
+                user_prompt=usr_prompt,
+                prompt_version=ASSISTANT_PROMPT_VERSION,
+                operation_type="assistant_query",
+            )
+            start = time.perf_counter()
+            try:
+                raw_answer = await provider.generate_structured(req, AssistantStructuredAnswer)
+            except AIProviderError as exc:
+                record_assistant_usage(
+                    db,
+                    organization_id=organization_id,
+                    project_id=project_id,
+                    user_id=user_id,
+                    conversation_id=convo.id,
+                    provider=provider_name,
+                    model=model_name,
+                    prompt_version=ASSISTANT_PROMPT_VERSION,
+                    operation_type="assistant_query",
+                    input_tokens=0,
+                    output_tokens=0,
+                    latency_ms=(time.perf_counter() - start) * 1000.0,
+                    status="failed",
+                    error_category=type(exc).__name__,
+                )
+                raise AppError("ai_unavailable", "AI assistant could not generate a validated response.", status_code=503) from exc
+
+            latency_ms = (time.perf_counter() - start) * 1000.0
+            validated, citations, rejected_ids = validate_assistant_answer(
+                raw_answer,
+                pack,
+                organization_id=organization_id,
+                project_id=project_id,
+            )
+            diagnostics = _build_diagnostics(pack, rejected_citation_ids=rejected_ids)
+            used_provider = provider_name
+            used_model = model_name
+            in_toks = max(1, len(usr_prompt) // 4)
+            out_toks = max(1, len(validated.model_dump_json()) // 4)
+            usage_status = "abstained" if validated.abstained else "succeeded"
+
+        uncertainty_label = UNCERTAINTY_DESCRIPTIONS[validated.uncertainty_classification]
+        uncertainty_note = build_uncertainty_note(
+            validated.uncertainty_classification,
+            rejected_count=len(rejected_ids),
+            has_superseded=pack.has_superseded_history,
+        )
 
     # Persist user message + usage + assistant message atomically inside a savepoint so a
     # cross-worker concurrent IntegrityError on uq_messages_user_idempotency can roll back cleanly
@@ -459,6 +567,7 @@ async def orchestrate_project_assistant(
     )
     citations_payload = [c.model_dump() for c in citations]
     metadata_payload = {
+        "mode": effective_mode,
         "uncertainty_classification": validated.uncertainty_classification.value,
         "uncertainty_label": uncertainty_label,
         "abstained": validated.abstained,
@@ -467,7 +576,8 @@ async def orchestrate_project_assistant(
         "follow_up_questions": validated.follow_up_questions,
         "provider": used_provider,
         "model": used_model,
-        "prompt_version": ASSISTANT_PROMPT_VERSION,
+        "prompt_version": used_prompt_version,
+        "request_id": request_id,
         "retrieval_count": len(pack.items),
         "diagnostics": diagnostics.model_dump(),
     }
@@ -483,6 +593,7 @@ async def orchestrate_project_assistant(
         assistant_metadata_json=json.dumps(metadata_payload),
         idempotency_key=clean_idem,
     )
+    convo.updated_at = utc_now()
     try:
         with db.begin_nested():
             db.add(user_msg)
@@ -494,8 +605,8 @@ async def orchestrate_project_assistant(
                 conversation_id=convo.id,
                 provider=used_provider,
                 model=used_model,
-                prompt_version=ASSISTANT_PROMPT_VERSION,
-                operation_type="assistant_query",
+                prompt_version=used_prompt_version,
+                operation_type=used_operation_type,
                 input_tokens=in_toks,
                 output_tokens=out_toks,
                 latency_ms=latency_ms,
@@ -533,7 +644,9 @@ async def orchestrate_project_assistant(
         follow_up_questions=validated.follow_up_questions,
         provider=used_provider,
         model=used_model,
-        prompt_version=ASSISTANT_PROMPT_VERSION,
+        prompt_version=used_prompt_version,
         diagnostics=diagnostics,
+        mode=effective_mode,
+        request_id=request_id,
         idempotent_replay=False,
     )

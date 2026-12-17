@@ -49,6 +49,10 @@ export async function apiRequest<T>(
     throw new ApiClientError(resp.status, code, message);
   }
 
+  if (resp.status === 204 || resp.headers.get("content-length") === "0") {
+    return undefined as T;
+  }
+
   return (await resp.json()) as T;
 }
 

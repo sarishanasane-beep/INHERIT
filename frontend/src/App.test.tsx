@@ -181,7 +181,7 @@ describe("INHERIT Frontend", () => {
     fireEvent.change(screen.getByPlaceholderText(/ask a question/i), {
       target: { value: "How does HMAC work?" },
     });
-    fireEvent.click(screen.getByRole("button", { name: /^ask$/i }));
+    fireEvent.click(screen.getByRole("button", { name: /^send$/i }));
     expect(await screen.findByText(/\[source\] Architecture Doc/i)).toBeInTheDocument();
 
     // Switch to Handovers tab, review versions, trigger 403 permission error

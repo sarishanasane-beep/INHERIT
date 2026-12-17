@@ -39,6 +39,7 @@ class AIRequest(BaseModel):
     timeout_seconds: float = Field(default=30.0, gt=0.0, le=300.0)
     prompt_version: str = Field(default="v1", min_length=1, max_length=64)
     operation_type: str | None = Field(default=None, max_length=64)
+    json_mode: bool = False
 
     @field_validator("system_prompt", "user_prompt", "prompt_version")
     @classmethod
@@ -61,6 +62,7 @@ class AIResponse(BaseModel):
     output_tokens: int | None = Field(default=None, ge=0)
     latency_ms: float | None = Field(default=None, ge=0.0)
     finish_reason: str | None = Field(default=None, max_length=64)
+    request_id: str | None = Field(default=None, max_length=128)
 
     @field_validator("provider", "model", "prompt_version")
     @classmethod

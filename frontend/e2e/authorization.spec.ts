@@ -107,7 +107,7 @@ test.describe("INHERIT Authorization, Privacy & Tenant Isolation", () => {
 
     await signInUi(page, ws.departingEmail, `Departing ${suffix}`);
     await navBtn(page, /ai assistant/i).click();
-    await expect(page.getByText(/no private ai threads yet/i)).toBeVisible();
+    await expect(page.getByText(/no conversations yet/i)).toBeVisible();
   });
 
   test("Revoked handover grants immediately terminate onboarding and project access", async ({

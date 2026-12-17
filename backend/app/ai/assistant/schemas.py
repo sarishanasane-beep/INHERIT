@@ -20,6 +20,9 @@ class QueryIntent(str, Enum):
     GENERAL_FACTUAL = "general_factual"
 
 
+AssistantMode = Literal["general", "project_intelligence"]
+
+
 class SupportClassification(str, Enum):
     """Descriptive evidence-grounding status without misleading numerical percentages."""
 
