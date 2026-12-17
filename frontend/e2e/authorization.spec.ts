@@ -161,6 +161,7 @@ test.describe("INHERIT Authorization, Privacy & Tenant Isolation", () => {
     await navBtn(page, /^handovers$/i).click();
     await page.getByRole("button", { name: /review versions/i }).first().click();
     await page.getByRole("button", { name: /revoke grant/i }).first().click();
+    await page.getByRole("button", { name: /confirm revoke/i }).click();
     await expect(page.getByRole("status")).toContainText(/revoked immediately/i);
 
     // Incoming member must immediately lose onboarding access in both UI and direct API

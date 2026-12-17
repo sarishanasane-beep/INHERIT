@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   BookOpen,
@@ -10,11 +10,13 @@ import {
   Layers,
   LogOut,
   MessageSquare,
+  Plus,
   RefreshCw,
   ShieldAlert,
   UserCheck,
   Users,
 } from "lucide-react";
+import { StatusBadge } from "../components/StatusBadge";
 import { useAuth } from "../features/auth/AuthContext";
 import { AssistantPanel } from "../features/workspace/AssistantPanel";
 import { DocumentsPanel } from "../features/workspace/DocumentsPanel";
@@ -34,7 +36,7 @@ import { TasksPanel } from "../features/workspace/TasksPanel";
 import { apiRequest } from "../lib/api";
 import type { NotificationItem, Organization, Project } from "../types/api";
 
-type TabId =
+export type WorkspaceTabId =
   | "overview"
   | "team"
   | "tasks"
@@ -48,20 +50,49 @@ type TabId =
   | "handovers"
   | "onboarding";
 
-const TABS: { id: TabId; label: string; icon: typeof Layers }[] = [
-  { id: "overview", label: "Overview", icon: Layers },
-  { id: "team", label: "Team & Cards", icon: Users },
-  { id: "tasks", label: "Tasks", icon: CheckSquare },
-  { id: "documents", label: "Documents", icon: FileText },
-  { id: "knowledge", label: "Knowledge", icon: BookOpen },
-  { id: "assistant", label: "AI Assistant", icon: MessageSquare },
-  { id: "github", label: "GitHub & Changes", icon: GitCommit },
-  { id: "decisions", label: "Decisions", icon: ShieldAlert },
-  { id: "questions", label: "Open Questions", icon: HelpCircle },
-  { id: "code-map", label: "Code Map", icon: GitBranch },
-  { id: "handovers", label: "Handovers", icon: RefreshCw },
-  { id: "onboarding", label: "Onboarding", icon: UserCheck },
+type TabId = WorkspaceTabId;
+
+const TAB_GROUPS: {
+  group: string;
+  items: { id: TabId; label: string; icon: typeof Layers }[];
+}[] = [
+  {
+    group: "Workspace",
+    items: [
+      { id: "overview", label: "Overview", icon: Layers },
+      { id: "team", label: "Team & Cards", icon: Users },
+      { id: "tasks", label: "Tasks", icon: CheckSquare },
+    ],
+  },
+  {
+    group: "Knowledge & Code",
+    items: [
+      { id: "documents", label: "Documents", icon: FileText },
+      { id: "knowledge", label: "Knowledge", icon: BookOpen },
+      { id: "assistant", label: "AI Assistant", icon: MessageSquare },
+      { id: "github", label: "GitHub & Changes", icon: GitCommit },
+      { id: "decisions", label: "Decisions", icon: ShieldAlert },
+      { id: "questions", label: "Open Questions", icon: HelpCircle },
+      { id: "code-map", label: "Code Map", icon: GitBranch },
+    ],
+  },
+  {
+    group: "Continuity & Handovers",
+    items: [
+      { id: "handovers", label: "Handovers", icon: RefreshCw },
+      { id: "onboarding", label: "Onboarding", icon: UserCheck },
+    ],
+  },
 ];
+
+function slugifyInput(value: string): string {
+  return value
+    .toLowerCase()
+    .trim()
+    .replace(/[^a-z0-9]+/g, "-")
+    .replace(/^-+|-+$/g, "")
+    .slice(0, 60);
+}
 
 export function WorkspacePage() {
   const { token, user, logout } = useAuth();
@@ -73,9 +104,13 @@ export function WorkspacePage() {
 
   const [orgName, setOrgName] = useState("");
   const [orgSlug, setOrgSlug] = useState("");
+  const [orgSlugTouched, setOrgSlugTouched] = useState(false);
+  const [showCreateOrgForm, setShowCreateOrgForm] = useState(false);
   const [projName, setProjName] = useState("");
   const [projSlug, setProjSlug] = useState("");
+  const [projSlugTouched, setProjSlugTouched] = useState(false);
   const [projDesc, setProjDesc] = useState("");
+  const [showCreateProjectForm, setShowCreateProjectForm] = useState(false);
   const [prefillHandoverUserId, setPrefillHandoverUserId] = useState<string>("");
   const [actionError, setActionError] = useState<string | null>(null);
   const [actionNotice, setActionNotice] = useState<string | null>(null);
@@ -97,6 +132,7 @@ export function WorkspacePage() {
   const activeProject =
     projectsQuery.data?.find((p) => p.id === selectedProjectId) ?? projectsQuery.data?.[0];
   const activeProjectId = activeProject?.id || "";
+  const isIncomingOnly = activeProject?.role === "incoming_member";
   const baseProjectPath =
     activeOrgId && activeProjectId
       ? `/organizations/${activeOrgId}/projects/${activeProjectId}`
@@ -109,7 +145,7 @@ export function WorkspacePage() {
 
   const overviewQuery = useQuery({
     queryKey: ["overview", baseProjectPath],
-    enabled: Boolean(baseProjectPath),
+    enabled: Boolean(baseProjectPath) && !isIncomingOnly,
     queryFn: () =>
       apiRequest<{
         project: { name: string; description: string; tech_stack: string; your_role: string };
@@ -126,12 +162,19 @@ export function WorkspacePage() {
       }),
     onSuccess: (org) => {
       setActionError(null);
+      setActionNotice(`Organization "${org.name}" created.`);
       setOrgName("");
       setOrgSlug("");
+      setOrgSlugTouched(false);
+      setShowCreateOrgForm(false);
       setSelectedOrgId(org.id);
+      setSelectedProjectId("");
       qc.invalidateQueries({ queryKey: ["orgs"] });
     },
-    onError: (err) => setActionError(err.message),
+    onError: (err) => {
+      setActionNotice(null);
+      setActionError(err.message);
+    },
   });
 
   const createProjectMut = useMutation({
@@ -147,13 +190,19 @@ export function WorkspacePage() {
       }),
     onSuccess: (proj) => {
       setActionError(null);
+      setActionNotice(`Project "${proj.name}" created.`);
       setProjName("");
       setProjSlug("");
+      setProjSlugTouched(false);
       setProjDesc("");
+      setShowCreateProjectForm(false);
       setSelectedProjectId(proj.id);
       qc.invalidateQueries({ queryKey: ["projects", activeOrgId] });
     },
-    onError: (err) => setActionError(err.message),
+    onError: (err) => {
+      setActionNotice(null);
+      setActionError(err.message);
+    },
   });
 
   const markNotifReadMut = useMutation({
@@ -162,7 +211,14 @@ export function WorkspacePage() {
     onSuccess: () => qc.invalidateQueries({ queryKey: ["notifications"] }),
   });
 
-  const isIncomingOnly = activeProject?.role === "incoming_member";
+  const activeOrg = (orgsQuery.data ?? []).find((o) => o.id === activeOrgId);
+  const unreadNotifCount = (notificationsQuery.data ?? []).filter((n) => !n.is_read).length;
+
+  useEffect(() => {
+    if (isIncomingOnly && activeTab === "overview") {
+      setActiveTab("onboarding");
+    }
+  }, [isIncomingOnly, activeProjectId]);
 
   return (
     <div className="flex min-h-screen flex-col bg-slate-50 md:flex-row">
@@ -185,9 +241,19 @@ export function WorkspacePage() {
         </div>
 
         <div className="mb-4">
-          <label className="mb-1 block text-xs font-medium text-slate-500">
-            Organization
-          </label>
+          <div className="mb-1 flex items-center justify-between">
+            <label className="block text-xs font-medium text-slate-500">
+              Organization
+            </label>
+            <button
+              type="button"
+              onClick={() => setShowCreateOrgForm((v) => !v)}
+              className="inline-flex items-center gap-0.5 text-[11px] font-medium text-slate-600 hover:text-slate-900"
+            >
+              <Plus className="h-3 w-3" />
+              New Org
+            </button>
+          </div>
           <select
             aria-label="Organization"
             value={activeOrgId}
@@ -209,9 +275,21 @@ export function WorkspacePage() {
         </div>
 
         <div className="mb-6">
-          <label className="mb-1 block text-xs font-medium text-slate-500">
-            Project
-          </label>
+          <div className="mb-1 flex items-center justify-between">
+            <label className="block text-xs font-medium text-slate-500">
+              Project
+            </label>
+            {activeOrgId && (
+              <button
+                type="button"
+                onClick={() => setShowCreateProjectForm((v) => !v)}
+                className="inline-flex items-center gap-0.5 text-[11px] font-medium text-slate-600 hover:text-slate-900"
+              >
+                <Plus className="h-3 w-3" />
+                New Project
+              </button>
+            )}
+          </div>
           <select
             aria-label="Project"
             value={activeProjectId}
@@ -229,53 +307,89 @@ export function WorkspacePage() {
           </select>
         </div>
 
-        <nav className="space-y-1" aria-label="Project sections">
-          {TABS.map((tab) => {
-            const Icon = tab.icon;
-            const active = activeTab === tab.id;
-            return (
-              <button
-                key={tab.id}
-                type="button"
-                onClick={() => {
-                  setActionError(null);
-                  setActionNotice(null);
-                  setActiveTab(tab.id);
-                }}
-                className={`flex w-full items-center gap-2.5 rounded-lg px-3 py-2 text-left text-sm transition ${
-                  active
-                    ? "bg-slate-900 font-medium text-white"
-                    : "text-slate-600 hover:bg-slate-100 hover:text-slate-900"
-                }`}
-              >
-                <Icon className="h-4 w-4" />
-                {tab.label}
-              </button>
-            );
-          })}
+        <nav className="space-y-4" aria-label="Project sections">
+          {TAB_GROUPS.map((grp) => (
+            <div key={grp.group}>
+              <div className="mb-1 px-2 text-[10px] font-semibold uppercase tracking-wider text-slate-400">
+                {grp.group}
+              </div>
+              <div className="space-y-0.5">
+                {grp.items.map((tab) => {
+                  const Icon = tab.icon;
+                  const active = activeTab === tab.id;
+                  return (
+                    <button
+                      key={tab.id}
+                      type="button"
+                      onClick={() => {
+                        setActionError(null);
+                        setActionNotice(null);
+                        setActiveTab(tab.id);
+                      }}
+                      className={`flex w-full items-center gap-2.5 rounded-lg px-3 py-1.5 text-left text-sm transition ${
+                        active
+                          ? "bg-slate-900 font-medium text-white"
+                          : "text-slate-600 hover:bg-slate-100 hover:text-slate-900"
+                      }`}
+                    >
+                      <Icon className="h-4 w-4 shrink-0" />
+                      {tab.label}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          ))}
         </nav>
 
         {(notificationsQuery.data ?? []).length > 0 && (
           <div className="mt-6 border-t border-slate-200 pt-4">
-            <h2 className="mb-2 text-xs font-semibold uppercase tracking-wider text-slate-400">
-              Notifications
-            </h2>
+            <div className="mb-2 flex items-center justify-between">
+              <h2 className="text-xs font-semibold uppercase tracking-wider text-slate-400">
+                Notifications
+              </h2>
+              {unreadNotifCount > 0 && (
+                <span className="rounded-full bg-sky-100 px-2 py-0.5 text-[10px] font-semibold text-sky-800">
+                  {unreadNotifCount} unread
+                </span>
+              )}
+            </div>
             <ul className="space-y-2 text-xs text-slate-600">
-              {notificationsQuery.data!.slice(0, 4).map((n) => (
+              {notificationsQuery.data!.slice(0, 5).map((n) => (
                 <li
                   key={n.id}
-                  className={`rounded p-2 ${n.is_read ? "bg-slate-50" : "bg-sky-50 font-medium"}`}
+                  className={`rounded border border-slate-100 p-2 ${n.is_read ? "bg-slate-50" : "bg-sky-50 font-medium"}`}
                 >
                   <div>{n.message}</div>
-                  {!n.is_read && (
-                    <button
-                      type="button"
-                      onClick={() => markNotifReadMut.mutate(n.id)}
-                      className="mt-1 text-[10px] text-slate-500 underline"
-                    >
-                      Mark read
-                    </button>
-                  )}
+                  <div className="mt-1 flex items-center gap-3">
+                    {n.event_type.startsWith("handover") && (
+                      <button
+                        type="button"
+                        onClick={() => setActiveTab(isIncomingOnly ? "onboarding" : "handovers")}
+                        className="text-[10px] font-semibold text-slate-700 underline"
+                      >
+                        Open
+                      </button>
+                    )}
+                    {n.event_type.includes("task") && (
+                      <button
+                        type="button"
+                        onClick={() => setActiveTab("tasks")}
+                        className="text-[10px] font-semibold text-slate-700 underline"
+                      >
+                        View Tasks
+                      </button>
+                    )}
+                    {!n.is_read && (
+                      <button
+                        type="button"
+                        onClick={() => markNotifReadMut.mutate(n.id)}
+                        className="text-[10px] text-slate-500 underline"
+                      >
+                        Mark read
+                      </button>
+                    )}
+                  </div>
                 </li>
               ))}
             </ul>
@@ -327,74 +441,137 @@ export function WorkspacePage() {
           </div>
         )}
 
-        {!orgsQuery.isLoading && !orgsQuery.isError && !activeOrgId && (
-          <section className="max-w-lg rounded-xl border border-slate-200 bg-white p-6">
-            <h2 className="text-base font-semibold text-slate-900">
-              Create your first Organization
-            </h2>
-            <p className="mt-1 text-sm text-slate-600">
-              Every project in INHERIT belongs to an isolated organization tenant.
-            </p>
+        {(orgsQuery.isLoading || (Boolean(activeOrgId) && projectsQuery.isLoading)) && (
+          <div className="mb-4 space-y-3" aria-busy="true" aria-label="Loading workspace">
+            <div className="h-16 animate-pulse rounded-xl border border-slate-200 bg-white" />
+            <div className="h-36 animate-pulse rounded-xl border border-slate-200 bg-white" />
+          </div>
+        )}
+
+        {((!orgsQuery.isLoading && !orgsQuery.isError && !activeOrgId) || showCreateOrgForm) && (
+          <section className="mb-6 max-w-lg rounded-xl border border-slate-200 bg-white p-6">
+            <div className="flex items-start justify-between gap-2">
+              <div>
+                <h2 className="text-base font-semibold text-slate-900">
+                  {activeOrgId ? "Create Another Organization" : "Create your first Organization"}
+                </h2>
+                <p className="mt-1 text-sm text-slate-600">
+                  Every project in INHERIT belongs to an isolated organization tenant.
+                </p>
+              </div>
+              {showCreateOrgForm && (
+                <button
+                  type="button"
+                  onClick={() => setShowCreateOrgForm(false)}
+                  className="text-xs text-slate-500 hover:text-slate-900"
+                >
+                  Close
+                </button>
+              )}
+            </div>
             <div className="mt-4 space-y-3">
-              <input
-                placeholder="Organization name (e.g., Acme Robotics)"
-                value={orgName}
-                onChange={(e) => setOrgName(e.target.value)}
-                className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm"
-              />
-              <input
-                placeholder="Slug (e.g., acme-robotics)"
-                value={orgSlug}
-                onChange={(e) => setOrgSlug(e.target.value)}
-                className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm"
-              />
+              <div>
+                <label className="mb-1 block text-xs font-medium text-slate-700">Organization Name</label>
+                <input
+                  placeholder="Organization name (e.g., Acme Robotics)"
+                  value={orgName}
+                  onChange={(e) => {
+                    const v = e.target.value;
+                    setOrgName(v);
+                    if (!orgSlugTouched) setOrgSlug(slugifyInput(v));
+                  }}
+                  className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm"
+                />
+              </div>
+              <div>
+                <label className="mb-1 block text-xs font-medium text-slate-700">URL Slug</label>
+                <input
+                  placeholder="Slug (e.g., acme-robotics)"
+                  value={orgSlug}
+                  onChange={(e) => {
+                    setOrgSlugTouched(true);
+                    setOrgSlug(e.target.value);
+                  }}
+                  className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm font-mono"
+                />
+              </div>
               <button
                 type="button"
                 onClick={() => createOrgMut.mutate()}
                 disabled={!orgName.trim() || !orgSlug.trim() || createOrgMut.isPending}
                 className="rounded-lg bg-slate-900 px-4 py-2 text-sm font-medium text-white disabled:opacity-50"
               >
-                Create Organization
+                {createOrgMut.isPending ? "Creating..." : "Create Organization"}
               </button>
             </div>
           </section>
         )}
 
-        {activeOrgId && !projectsQuery.isLoading && !projectsQuery.isError && !activeProjectId && (
-          <section className="max-w-lg rounded-xl border border-slate-200 bg-white p-6">
-            <h2 className="text-base font-semibold text-slate-900">
-              Create a Project Workspace
-            </h2>
-            <p className="mt-1 text-sm text-slate-600">
-              Projects are the central knowledge continuity boundary.
-            </p>
+        {activeOrgId &&
+          ((!projectsQuery.isLoading && !projectsQuery.isError && !activeProjectId) || showCreateProjectForm) && (
+          <section className="mb-6 max-w-lg rounded-xl border border-slate-200 bg-white p-6">
+            <div className="flex items-start justify-between gap-2">
+              <div>
+                <h2 className="text-base font-semibold text-slate-900">
+                  {activeProjectId ? "Create Another Project" : "Create a Project Workspace"}
+                </h2>
+                <p className="mt-1 text-sm text-slate-600">
+                  Projects are the central knowledge continuity boundary for tasks, documents, AI provenance, and handovers.
+                </p>
+              </div>
+              {showCreateProjectForm && (
+                <button
+                  type="button"
+                  onClick={() => setShowCreateProjectForm(false)}
+                  className="text-xs text-slate-500 hover:text-slate-900"
+                >
+                  Close
+                </button>
+              )}
+            </div>
             <div className="mt-4 space-y-3">
-              <input
-                placeholder="Project name"
-                value={projName}
-                onChange={(e) => setProjName(e.target.value)}
-                className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm"
-              />
-              <input
-                placeholder="Slug (lowercase-hyphen)"
-                value={projSlug}
-                onChange={(e) => setProjSlug(e.target.value)}
-                className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm"
-              />
-              <textarea
-                placeholder="Short description"
-                value={projDesc}
-                onChange={(e) => setProjDesc(e.target.value)}
-                rows={3}
-                className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm"
-              />
+              <div>
+                <label className="mb-1 block text-xs font-medium text-slate-700">Project Name</label>
+                <input
+                  placeholder="Project name"
+                  value={projName}
+                  onChange={(e) => {
+                    const v = e.target.value;
+                    setProjName(v);
+                    if (!projSlugTouched) setProjSlug(slugifyInput(v));
+                  }}
+                  className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm"
+                />
+              </div>
+              <div>
+                <label className="mb-1 block text-xs font-medium text-slate-700">URL Slug</label>
+                <input
+                  placeholder="Slug (lowercase-hyphen)"
+                  value={projSlug}
+                  onChange={(e) => {
+                    setProjSlugTouched(true);
+                    setProjSlug(e.target.value);
+                  }}
+                  className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm font-mono"
+                />
+              </div>
+              <div>
+                <label className="mb-1 block text-xs font-medium text-slate-700">Description</label>
+                <textarea
+                  placeholder="Short description"
+                  value={projDesc}
+                  onChange={(e) => setProjDesc(e.target.value)}
+                  rows={3}
+                  className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm"
+                />
+              </div>
               <button
                 type="button"
                 onClick={() => createProjectMut.mutate()}
                 disabled={!projName.trim() || !projSlug.trim() || createProjectMut.isPending}
                 className="rounded-lg bg-slate-900 px-4 py-2 text-sm font-medium text-white disabled:opacity-50"
               >
-                Create Project
+                {createProjectMut.isPending ? "Creating..." : "Create Project"}
               </button>
             </div>
           </section>
@@ -402,6 +579,42 @@ export function WorkspacePage() {
 
         {baseProjectPath && (
           <div className="space-y-6">
+            <header className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-slate-200 bg-white px-4 py-3">
+              <div>
+                <div className="flex flex-wrap items-center gap-2 text-xs text-slate-600">
+                  <span className="font-medium text-slate-800">
+                    {activeOrg?.name ?? "Organization"} / {activeProject?.name ?? "Project"}
+                  </span>
+                  <StatusBadge value={activeProject?.role ?? "member"} />
+                </div>
+              </div>
+              {!isIncomingOnly && (
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => setActiveTab("documents")}
+                    className="rounded border border-slate-200 bg-slate-50 px-2.5 py-1 text-xs font-medium text-slate-700 hover:bg-slate-100"
+                  >
+                    + Upload Doc
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setActiveTab("assistant")}
+                    className="rounded border border-slate-200 bg-slate-50 px-2.5 py-1 text-xs font-medium text-slate-700 hover:bg-slate-100"
+                  >
+                    Ask AI
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setActiveTab("handovers")}
+                    className="rounded bg-slate-900 px-2.5 py-1 text-xs font-medium text-white hover:bg-slate-800"
+                  >
+                    Transition Hub
+                  </button>
+                </div>
+              )}
+            </header>
+
             {isIncomingOnly && activeTab !== "onboarding" && (
               <div className="rounded-lg border border-amber-200 bg-amber-50 px-4 py-2.5 text-xs text-amber-900">
                 Your role is scoped as <strong>incoming_member</strong>. Full workspace tabs may return 403 until granted broader membership; use the{" "}
@@ -426,6 +639,7 @@ export function WorkspacePage() {
                 overview={overviewQuery.data}
                 onError={setActionError}
                 onNotice={setActionNotice}
+                onNavigateTab={setActiveTab}
               />
             )}
             {activeTab === "team" && (

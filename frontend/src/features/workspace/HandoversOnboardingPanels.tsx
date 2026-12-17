@@ -53,10 +53,12 @@ export function HandoversPanel({
   const [taskDispositions, setTaskDispositions] = useState<Record<string, string>>({});
   const [taskProposedOwners, setTaskProposedOwners] = useState<Record<string, string>>({});
   const [taskNextActions, setTaskNextActions] = useState<Record<string, string>>({});
+  const [taskRationales, setTaskRationales] = useState<Record<string, string>>({});
   const [granteeUserId, setGranteeUserId] = useState("");
   const [grantDays, setGrantDays] = useState(14);
   const [transferTaskId, setTransferTaskId] = useState("");
   const [transferOwnerId, setTransferOwnerId] = useState("");
+  const [confirmRevokeGrantId, setConfirmRevokeGrantId] = useState<string | null>(null);
 
   useEffect(() => {
     if (initialDepartingUserId) {
@@ -159,7 +161,7 @@ export function HandoversPanel({
         .map((t) => ({
           task_id: t.id,
           disposition: taskDispositions[t.id] || (t.status === "blocked" ? "blocked" : "continue_as_is"),
-          rationale: "Updated during handover draft revision.",
+          rationale: taskRationales[t.id]?.trim() || "Updated during handover draft revision.",
           proposed_owner_user_id: taskProposedOwners[t.id] || null,
           required_next_action: taskNextActions[t.id]?.trim() || "",
         }));
@@ -409,6 +411,17 @@ export function HandoversPanel({
       </form>
 
       <div className="space-y-3">
+        {handoversQuery.isLoading && (
+          <div className="h-24 animate-pulse rounded-xl border border-slate-200 bg-white" />
+        )}
+        {!handoversQuery.isLoading && (handoversQuery.data ?? []).length === 0 && (
+          <div className="rounded-xl border border-slate-200 bg-white p-5 text-xs text-slate-600">
+            <div className="font-semibold text-slate-800">No handovers created yet</div>
+            <p className="mt-1">
+              Use the initiation form above (or click &ldquo;Initiate Handover&rdquo; from a Member Knowledge Card) to reconstruct an evidence-backed handover draft.
+            </p>
+          </div>
+        )}
         {(handoversQuery.data ?? []).map((h) => (
           <div key={h.id} className="rounded-xl border border-slate-200 bg-white p-4">
             <div className="flex flex-wrap items-center justify-between gap-2">
@@ -433,6 +446,36 @@ export function HandoversPanel({
 
             {selectedHandoverId === h.id && versionsQuery.data && (
               <div className="mt-4 space-y-4 border-t border-slate-100 pt-4">
+                {/* 4-Stage Lifecycle Progress */}
+                <div className="grid grid-cols-2 gap-2 text-[11px] sm:grid-cols-4">
+                  {[
+                    { step: "1. Reconstruct", active: true },
+                    {
+                      step: "2. Review",
+                      active: ["under_review", "changes_requested", "awaiting_project_approval", "approved", "approved_without_departing_member", "published"].includes(h.status),
+                    },
+                    {
+                      step: "3. Approved (Immutable)",
+                      active: ["approved", "approved_without_departing_member", "published"].includes(h.status),
+                    },
+                    {
+                      step: "4. Published & Granted",
+                      active: h.status === "published",
+                    },
+                  ].map((st) => (
+                    <div
+                      key={st.step}
+                      className={`rounded border px-2.5 py-1.5 font-medium ${
+                        st.active
+                          ? "border-slate-900 bg-slate-900 text-white"
+                          : "border-slate-200 bg-slate-50 text-slate-500"
+                      }`}
+                    >
+                      {st.step}
+                    </div>
+                  ))}
+                </div>
+
                 {/* 14-Section Intelligence Explorer for Latest Version */}
                 {latestVersion && (
                   <div className="space-y-3 rounded-lg border border-slate-200 bg-slate-50 p-3 text-xs">
@@ -478,62 +521,231 @@ export function HandoversPanel({
                     )}
 
                     {activeSectionTab === "context" && (
-                      <div className="space-y-1.5 rounded bg-white p-2.5">
+                      <div className="space-y-2 rounded bg-white p-3">
                         <div>
-                          <strong>Project Context:</strong> {String(latestVersion.content?.project_context ?? "")}
+                          <div className="font-semibold text-slate-800">Project Context</div>
+                          <p className="mt-0.5 text-slate-700">
+                            {String(latestVersion.content?.project_context ?? "No project context recorded.")}
+                          </p>
                         </div>
                         <div>
-                          <strong>Responsibilities ({((latestSections["2_departing_member_responsibilities"] as unknown[]) ?? []).length}):</strong>{" "}
-                          {JSON.stringify(latestSections["2_departing_member_responsibilities"] ?? latestVersion.content?.responsibilities ?? [])}
+                          <div className="font-semibold text-slate-800">
+                            Responsibilities ({((latestSections["2_departing_member_responsibilities"] as unknown[]) ?? []).length})
+                          </div>
+                          {((latestSections["2_departing_member_responsibilities"] as Array<Record<string, unknown> | string>) ?? []).length === 0 ? (
+                            <p className="mt-0.5 text-slate-500">No responsibilities recorded.</p>
+                          ) : (
+                            <ul className="mt-1 space-y-1">
+                              {((latestSections["2_departing_member_responsibilities"] as Array<Record<string, unknown> | string>) ?? []).map((item, idx) =>
+                                typeof item === "string" ? (
+                                  <li key={`${item}-${idx}`} className="rounded bg-slate-50 px-2 py-1 text-slate-700">
+                                    {item}
+                                  </li>
+                                ) : (
+                                  <li key={idx} className="flex flex-wrap items-center justify-between gap-2 rounded bg-slate-50 px-2 py-1">
+                                    <span className="text-slate-800">{String(item.responsibility ?? item.title ?? item.summary ?? "Responsibility")}</span>
+                                    {Boolean(item.claim_classification) && (
+                                      <StatusBadge value={String(item.claim_classification)} />
+                                    )}
+                                  </li>
+                                )
+                              )}
+                            </ul>
+                          )}
                         </div>
                       </div>
                     )}
                     {activeSectionTab === "work" && (
-                      <div className="space-y-1.5 rounded bg-white p-2.5">
-                        <div>
-                          <strong>Completed:</strong> {((latestSections["3_work_completed"] as unknown[]) ?? []).length} |{" "}
-                          <strong>In Progress:</strong> {((latestSections["4_work_in_progress"] as unknown[]) ?? []).length} |{" "}
-                          <strong>Blocked:</strong> {((latestSections["5_blocked_work"] as unknown[]) ?? []).length}
+                      <div className="space-y-2 rounded bg-white p-3">
+                        <div className="grid grid-cols-3 gap-2">
+                          <div className="rounded bg-slate-50 p-2">
+                            <div className="text-[11px] text-slate-500">Completed</div>
+                            <div className="font-semibold text-slate-900">
+                              {((latestSections["3_work_completed"] as unknown[]) ?? []).length}
+                            </div>
+                          </div>
+                          <div className="rounded bg-slate-50 p-2">
+                            <div className="text-[11px] text-slate-500">In Progress</div>
+                            <div className="font-semibold text-slate-900">
+                              {((latestSections["4_work_in_progress"] as unknown[]) ?? []).length}
+                            </div>
+                          </div>
+                          <div className="rounded bg-slate-50 p-2">
+                            <div className="text-[11px] text-slate-500">Blocked</div>
+                            <div className="font-semibold text-rose-800">
+                              {((latestSections["5_blocked_work"] as unknown[]) ?? []).length}
+                            </div>
+                          </div>
                         </div>
                         <div>
-                          <strong>Next Actions:</strong> {JSON.stringify(latestSections["6_next_actions"] ?? [])}
+                          <div className="font-semibold text-slate-800">Recommended Next Actions</div>
+                          {((latestSections["6_next_actions"] as Array<Record<string, unknown> | string>) ?? []).length === 0 ? (
+                            <p className="mt-0.5 text-slate-500">No explicit next actions recorded.</p>
+                          ) : (
+                            <ul className="mt-1 space-y-1">
+                              {((latestSections["6_next_actions"] as Array<Record<string, unknown> | string>) ?? []).map((act, idx) =>
+                                typeof act === "string" ? (
+                                  <li key={idx} className="rounded bg-slate-50 px-2 py-1 text-slate-700">{act}</li>
+                                ) : (
+                                  <li key={idx} className="flex flex-wrap items-center justify-between gap-2 rounded bg-slate-50 px-2 py-1">
+                                    <span className="text-slate-800">{String(act.title ?? act.action ?? act.required_next_action ?? "Action")}</span>
+                                    {Boolean(act.disposition) && <StatusBadge value={String(act.disposition)} kind="disposition" />}
+                                  </li>
+                                )
+                              )}
+                            </ul>
+                          )}
                         </div>
                       </div>
                     )}
                     {activeSectionTab === "decisions" && (
-                      <div className="space-y-1.5 rounded bg-white p-2.5">
+                      <div className="space-y-2 rounded bg-white p-3">
                         <div>
-                          <strong>Decisions (status preserved):</strong> {JSON.stringify(latestSections["7_decisions_and_rationale"] ?? latestVersion.content?.decisions ?? [])}
+                          <div className="font-semibold text-slate-800">Decisions (status preserved)</div>
+                          {((latestSections["7_decisions_and_rationale"] as Array<Record<string, unknown> | string>) ?? []).length === 0 ? (
+                            <p className="mt-0.5 text-slate-500">No decisions linked to this handover.</p>
+                          ) : (
+                            <ul className="mt-1 space-y-1">
+                              {((latestSections["7_decisions_and_rationale"] as Array<Record<string, unknown> | string>) ?? []).map((dec, idx) =>
+                                typeof dec === "string" ? (
+                                  <li key={idx} className="rounded bg-slate-50 px-2 py-1 text-slate-700">{dec}</li>
+                                ) : (
+                                  <li key={idx} className="rounded bg-slate-50 px-2 py-1.5">
+                                    <div className="flex flex-wrap items-center justify-between gap-2">
+                                      <span className="font-medium text-slate-800">{String(dec.title ?? "Decision")}</span>
+                                      {Boolean(dec.status) && <StatusBadge value={String(dec.status)} />}
+                                    </div>
+                                    {Boolean(dec.rationale) && (
+                                      <p className="mt-0.5 text-[11px] text-slate-600">{String(dec.rationale)}</p>
+                                    )}
+                                  </li>
+                                )
+                              )}
+                            </ul>
+                          )}
                         </div>
                         <div>
-                          <strong>Open Questions:</strong> {JSON.stringify(latestSections["8_open_questions"] ?? [])}
+                          <div className="font-semibold text-slate-800">Open Questions</div>
+                          {((latestSections["8_open_questions"] as Array<Record<string, unknown> | string>) ?? []).length === 0 ? (
+                            <p className="mt-0.5 text-slate-500">No open questions linked.</p>
+                          ) : (
+                            <ul className="mt-1 space-y-1">
+                              {((latestSections["8_open_questions"] as Array<Record<string, unknown> | string>) ?? []).map((q, idx) =>
+                                typeof q === "string" ? (
+                                  <li key={idx} className="rounded bg-slate-50 px-2 py-1 text-slate-700">{q}</li>
+                                ) : (
+                                  <li key={idx} className="flex flex-wrap items-center justify-between gap-2 rounded bg-slate-50 px-2 py-1">
+                                    <span className="text-slate-800">{String(q.question ?? q.title ?? "Question")}</span>
+                                    {Boolean(q.status) && <StatusBadge value={String(q.status)} />}
+                                  </li>
+                                )
+                              )}
+                            </ul>
+                          )}
                         </div>
                       </div>
                     )}
                     {activeSectionTab === "code" && (
-                      <div className="space-y-1.5 rounded bg-white p-2.5">
+                      <div className="space-y-2 rounded bg-white p-3">
                         <div>
-                          <strong>GitHub &amp; Code Areas:</strong> {JSON.stringify(latestSections["9_technical_architecture_and_code_areas"] ?? {})}
+                          <div className="font-semibold text-slate-800">GitHub &amp; Code Areas</div>
+                          {(() => {
+                            const codeObj = (latestSections["9_technical_architecture_and_code_areas"] as Record<string, unknown>) ?? {};
+                            const comps = (codeObj.owned_components as Array<Record<string, unknown>>) ?? [];
+                            const commits = (codeObj.recent_commits as Array<Record<string, unknown>>) ?? [];
+                            const prs = (codeObj.pull_requests as Array<Record<string, unknown>>) ?? [];
+                            if (comps.length === 0 && commits.length === 0 && prs.length === 0) {
+                              return <p className="mt-0.5 text-slate-500">No Code Map components or repository commits linked.</p>;
+                            }
+                            return (
+                              <div className="mt-1 space-y-1.5">
+                                {comps.length > 0 && (
+                                  <div className="flex flex-wrap gap-1.5">
+                                    {comps.map((c, idx) => (
+                                      <span key={idx} className="rounded border border-slate-200 bg-slate-50 px-2 py-0.5 text-[11px] text-slate-800">
+                                        {String(c.name ?? "Component")} {c.repo_path ? `(${String(c.repo_path)})` : ""}
+                                      </span>
+                                    ))}
+                                  </div>
+                                )}
+                                {(commits.length > 0 || prs.length > 0) && (
+                                  <div className="text-[11px] text-slate-600">
+                                    Linked repository activity: {commits.length} commit(s), {prs.length} pull request(s).
+                                  </div>
+                                )}
+                              </div>
+                            );
+                          })()}
                         </div>
                         <div>
-                          <strong>Relevant Docs &amp; Sources:</strong> {JSON.stringify(latestSections["10_relevant_documents_and_resources"] ?? [])}
+                          <div className="font-semibold text-slate-800">Relevant Docs &amp; Sources</div>
+                          {((latestSections["10_relevant_documents_and_resources"] as Array<Record<string, unknown> | string>) ?? []).length === 0 ? (
+                            <p className="mt-0.5 text-slate-500">No clean documents or source records linked.</p>
+                          ) : (
+                            <ul className="mt-1 space-y-1">
+                              {((latestSections["10_relevant_documents_and_resources"] as Array<Record<string, unknown> | string>) ?? []).map((doc, idx) =>
+                                typeof doc === "string" ? (
+                                  <li key={idx} className="rounded bg-slate-50 px-2 py-1 text-slate-700">{doc}</li>
+                                ) : (
+                                  <li key={idx} className="flex flex-wrap items-center justify-between gap-2 rounded bg-slate-50 px-2 py-1">
+                                    <span className="text-slate-800">{String(doc.title ?? "Document")}</span>
+                                    {Boolean(doc.source_type ?? doc.document_type) && (
+                                      <StatusBadge value={String(doc.source_type ?? doc.document_type)} />
+                                    )}
+                                  </li>
+                                )
+                              )}
+                            </ul>
+                          )}
                         </div>
                       </div>
                     )}
                     {activeSectionTab === "gaps" && (
-                      <div className="space-y-1.5 rounded bg-white p-2.5">
+                      <div className="space-y-2 rounded bg-white p-3">
                         <div>
-                          <strong>Dependencies &amp; Risks:</strong> {JSON.stringify(latestSections["11_dependencies_and_risks"] ?? [])}
+                          <div className="font-semibold text-slate-800">Dependencies &amp; Risks</div>
+                          {((latestSections["11_dependencies_and_risks"] as Array<Record<string, unknown> | string>) ?? []).length === 0 ? (
+                            <p className="mt-0.5 text-slate-500">No explicit dependency risks recorded.</p>
+                          ) : (
+                            <ul className="mt-1 list-disc space-y-0.5 pl-4 text-slate-700">
+                              {((latestSections["11_dependencies_and_risks"] as Array<Record<string, unknown> | string>) ?? []).map((r, idx) => (
+                                <li key={idx}>{typeof r === "string" ? r : String(r.summary ?? r.title ?? r.risk ?? "Risk item")}</li>
+                              ))}
+                            </ul>
+                          )}
                         </div>
                         <div>
-                          <strong>Knowledge Gaps:</strong> {JSON.stringify(latestSections["12_knowledge_gaps"] ?? latestVersion.content?.missing_knowledge ?? [])}
+                          <div className="font-semibold text-slate-800">Knowledge Gaps</div>
+                          {((latestSections["12_knowledge_gaps"] as Array<Record<string, unknown> | string>) ?? []).length === 0 ? (
+                            <p className="mt-0.5 text-slate-500">No knowledge gaps flagged.</p>
+                          ) : (
+                            <ul className="mt-1 list-disc space-y-0.5 pl-4 text-amber-900">
+                              {((latestSections["12_knowledge_gaps"] as Array<Record<string, unknown> | string>) ?? []).map((g, idx) => (
+                                <li key={idx}>{typeof g === "string" ? g : String(g.gap ?? g.description ?? g.title ?? "Knowledge gap")}</li>
+                              ))}
+                            </ul>
+                          )}
                         </div>
                         <div>
-                          <strong>Incoming Priorities &amp; Clarifications:</strong>{" "}
-                          {JSON.stringify({
-                            priorities: latestSections["13_recommended_incoming_priorities"] ?? [],
-                            clarifications: latestSections["14_items_requiring_human_clarification"] ?? [],
-                          })}
+                          <div className="font-semibold text-slate-800">Incoming Priorities &amp; Items Requiring Clarification</div>
+                          <div className="mt-1 grid gap-2 sm:grid-cols-2">
+                            <div className="rounded bg-slate-50 p-2">
+                              <div className="font-medium text-slate-700">Priorities</div>
+                              <ul className="mt-1 list-disc space-y-0.5 pl-4 text-slate-600">
+                                {((latestSections["13_recommended_incoming_priorities"] as Array<Record<string, unknown> | string>) ?? []).map((p, idx) => (
+                                  <li key={idx}>{typeof p === "string" ? p : String(p.title ?? p.priority ?? "Priority")}</li>
+                                ))}
+                              </ul>
+                            </div>
+                            <div className="rounded bg-slate-50 p-2">
+                              <div className="font-medium text-slate-700">Human Clarifications</div>
+                              <ul className="mt-1 list-disc space-y-0.5 pl-4 text-slate-600">
+                                {((latestSections["14_items_requiring_human_clarification"] as Array<Record<string, unknown> | string>) ?? []).map((c, idx) => (
+                                  <li key={idx}>{typeof c === "string" ? c : String(c.question ?? c.note ?? c.title ?? "Clarification")}</li>
+                                ))}
+                              </ul>
+                            </div>
+                          </div>
                         </div>
                       </div>
                     )}
@@ -549,8 +761,8 @@ export function HandoversPanel({
                   className="space-y-2 rounded-lg border border-slate-200 bg-slate-50 p-3 text-xs"
                 >
                   <div className="font-semibold text-slate-800">Create New Version, Correct Content &amp; Set Dispositions</div>
-                  {(tasksQuery.data ?? []).slice(0, 6).map((t) => (
-                    <div key={t.id} className="grid gap-1.5 rounded border border-slate-200 bg-white p-2 sm:grid-cols-4">
+                  {(tasksQuery.data ?? []).map((t) => (
+                    <div key={t.id} className="grid gap-1.5 rounded border border-slate-200 bg-white p-2 sm:grid-cols-5">
                       <span className="truncate font-medium text-slate-800">{t.title}</span>
                       <select
                         aria-label={`Disposition for ${t.title}`}
@@ -587,6 +799,15 @@ export function HandoversPanel({
                         value={taskNextActions[t.id] ?? ""}
                         onChange={(e) =>
                           setTaskNextActions((prev) => ({ ...prev, [t.id]: e.target.value }))
+                        }
+                        className="rounded border border-slate-300 px-2 py-0.5 text-xs"
+                      />
+                      <input
+                        aria-label={`Rationale for ${t.title}`}
+                        placeholder="Rationale (optional)..."
+                        value={taskRationales[t.id] ?? ""}
+                        onChange={(e) =>
+                          setTaskRationales((prev) => ({ ...prev, [t.id]: e.target.value }))
                         }
                         className="rounded border border-slate-300 px-2 py-0.5 text-xs"
                       />
@@ -827,10 +1048,30 @@ export function HandoversPanel({
                         </div>
                         {g.revoked_at ? (
                           <StatusBadge value="rejected" />
+                        ) : confirmRevokeGrantId === g.id ? (
+                          <div className="flex items-center gap-1.5">
+                            <button
+                              type="button"
+                              onClick={() => {
+                                revokeGrantMut.mutate(g.id);
+                                setConfirmRevokeGrantId(null);
+                              }}
+                              className="rounded bg-rose-700 px-2 py-0.5 text-xs font-medium text-white"
+                            >
+                              Confirm Revoke
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setConfirmRevokeGrantId(null)}
+                              className="rounded border border-slate-300 bg-white px-2 py-0.5 text-xs text-slate-700"
+                            >
+                              Cancel
+                            </button>
+                          </div>
                         ) : (
                           <button
                             type="button"
-                            onClick={() => revokeGrantMut.mutate(g.id)}
+                            onClick={() => setConfirmRevokeGrantId(g.id)}
                             className="rounded border border-rose-300 bg-rose-50 px-2 py-0.5 text-xs font-medium text-rose-800"
                           >
                             Revoke Grant

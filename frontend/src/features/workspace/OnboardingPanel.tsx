@@ -202,6 +202,13 @@ export function OnboardingPanel({
         )}
       </div>
 
+      {(handoversQuery.isLoading || (Boolean(activeHandoverId) && onboardingQuery.isLoading)) && (
+        <div className="space-y-3" aria-busy="true" aria-label="Loading onboarding package">
+          <div className="h-20 animate-pulse rounded-xl border border-slate-200 bg-white" />
+          <div className="h-44 animate-pulse rounded-xl border border-slate-200 bg-white" />
+        </div>
+      )}
+
       {onboardingQuery.error && (
         <div role="alert" className="rounded-xl border border-rose-200 bg-rose-50 p-4 text-xs text-rose-800">
           {onboardingQuery.error instanceof Error
@@ -240,6 +247,30 @@ export function OnboardingPanel({
           {data.approved_without_departing_member && data.approval_disclosure && (
             <div role="note" className="rounded-lg border border-amber-300 bg-amber-50 p-3 text-xs text-amber-950">
               <strong>Approval Disclosure:</strong> {data.approval_disclosure}
+            </div>
+          )}
+
+          {data.access_grant?.scope && (
+            <div className="flex flex-wrap items-center gap-1.5 rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-[11px]">
+              <span className="font-semibold text-slate-700">Granted Scope:</span>
+              {(["handover_overview", "tasks", "decisions", "documents", "github", "assistant_qna"] as const).map((key) => {
+                const enabled = data.access_grant?.scope?.[key] ?? true;
+                return (
+                  <span
+                    key={key}
+                    className={`rounded border px-2 py-0.5 font-medium ${
+                      enabled
+                        ? "border-emerald-200 bg-emerald-50 text-emerald-800"
+                        : "border-slate-200 bg-white text-slate-400 line-through"
+                    }`}
+                  >
+                    {key.replaceAll("_", " ")}
+                  </span>
+                );
+              })}
+              <span className="rounded border border-slate-300 bg-white px-2 py-0.5 font-medium text-slate-600">
+                private AI excluded
+              </span>
             </div>
           )}
 

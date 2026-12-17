@@ -11,6 +11,8 @@ import type {
   ProjectMemberItem,
 } from "../../types/api";
 
+import type { WorkspaceTabId } from "../../pages/WorkspacePage";
+
 interface Props {
   token: string | null;
   activeOrgId: string;
@@ -23,7 +25,24 @@ interface Props {
   };
   onError: (msg: string | null) => void;
   onNotice: (msg: string | null) => void;
+  onNavigateTab?: (tab: WorkspaceTabId) => void;
 }
+
+const COUNT_KEY_TO_TAB: Record<string, WorkspaceTabId> = {
+  tasks_total: "tasks",
+  tasks_active: "tasks",
+  tasks_blocked: "tasks",
+  tasks: "tasks",
+  open_tasks: "tasks",
+  blocked_tasks: "tasks",
+  documents: "documents",
+  knowledge_facts: "knowledge",
+  decisions: "decisions",
+  open_questions: "questions",
+  handovers: "handovers",
+  code_components: "code-map",
+  members: "team",
+};
 
 export function OverviewPanel({
   token,
@@ -34,6 +53,7 @@ export function OverviewPanel({
   overview,
   onError,
   onNotice,
+  onNavigateTab,
 }: Props) {
   const qc = useQueryClient();
   const [editing, setEditing] = useState(false);
@@ -190,14 +210,72 @@ export function OverviewPanel({
 
         {overview?.counts && (
           <div className="mt-4 grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-6">
-            {Object.entries(overview.counts).map(([k, v]) => (
-              <div key={k} className="rounded-lg border border-slate-100 bg-slate-50 p-3">
-                <div className="text-xs text-slate-500">{k.replaceAll("_", " ")}</div>
-                <div className="mt-1 text-lg font-semibold text-slate-900">{v}</div>
-              </div>
-            ))}
+            {Object.entries(overview.counts).map(([k, v]) => {
+              const targetTab = COUNT_KEY_TO_TAB[k];
+              if (targetTab && onNavigateTab) {
+                return (
+                  <button
+                    key={k}
+                    type="button"
+                    onClick={() => onNavigateTab(targetTab)}
+                    className="rounded-lg border border-slate-100 bg-slate-50 p-3 text-left transition hover:border-slate-300 hover:bg-slate-100"
+                  >
+                    <div className="text-xs text-slate-500">{k.replaceAll("_", " ")}</div>
+                    <div className="mt-1 text-lg font-semibold text-slate-900">{v}</div>
+                  </button>
+                );
+              }
+              return (
+                <div key={k} className="rounded-lg border border-slate-100 bg-slate-50 p-3">
+                  <div className="text-xs text-slate-500">{k.replaceAll("_", " ")}</div>
+                  <div className="mt-1 text-lg font-semibold text-slate-900">{v}</div>
+                </div>
+              );
+            })}
           </div>
         )}
+
+        {overview?.counts &&
+          (overview.counts.tasks_total ?? overview.counts.tasks ?? 0) === 0 &&
+          (overview.counts.documents ?? 0) === 0 &&
+          onNavigateTab && (
+            <div className="mt-4 rounded-lg border border-sky-200 bg-sky-50 p-3 text-xs text-sky-950">
+              <div className="font-semibold">New Project Continuity Checklist</div>
+              <p className="mt-0.5 text-sky-900">
+                Accumulate evidence early so future team transitions never lose context:
+              </p>
+              <div className="mt-2 flex flex-wrap gap-2">
+                <button
+                  type="button"
+                  onClick={() => onNavigateTab("team")}
+                  className="rounded border border-sky-300 bg-white px-2.5 py-1 font-medium text-sky-900 hover:bg-sky-100"
+                >
+                  1. Invite Team
+                </button>
+                <button
+                  type="button"
+                  onClick={() => onNavigateTab("documents")}
+                  className="rounded border border-sky-300 bg-white px-2.5 py-1 font-medium text-sky-900 hover:bg-sky-100"
+                >
+                  2. Upload Documents
+                </button>
+                <button
+                  type="button"
+                  onClick={() => onNavigateTab("tasks")}
+                  className="rounded border border-sky-300 bg-white px-2.5 py-1 font-medium text-sky-900 hover:bg-sky-100"
+                >
+                  3. Track Tasks
+                </button>
+                <button
+                  type="button"
+                  onClick={() => onNavigateTab("decisions")}
+                  className="rounded border border-sky-300 bg-white px-2.5 py-1 font-medium text-sky-900 hover:bg-sky-100"
+                >
+                  4. Record Decisions
+                </button>
+              </div>
+            </div>
+          )}
 
         {editing && (
           <form
@@ -281,6 +359,15 @@ export function OverviewPanel({
         >
           Link Repository
         </button>
+        {onNavigateTab && (
+          <button
+            type="button"
+            onClick={() => onNavigateTab("github")}
+            className="rounded-lg px-2.5 py-1.5 text-xs font-medium text-slate-600 underline hover:text-slate-900"
+          >
+            Sync &amp; Commits
+          </button>
+        )}
       </form>
 
       {/* Shared Project Conversations */}

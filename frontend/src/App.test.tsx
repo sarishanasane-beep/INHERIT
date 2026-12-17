@@ -1063,4 +1063,179 @@ describe("INHERIT Frontend", () => {
     fireEvent.click(screen.getByRole("button", { name: /log as open question/i }));
     expect(await screen.findByRole("status")).toHaveTextContent(/logged to open questions/i);
   });
+
+  it("supports Prompt 17 auto-slugification, grouped navigation, and incoming_member default onboarding with grant scope badges", async () => {
+    let overviewRequested = false;
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const url = typeof input === "string" ? input : input instanceof Request ? input.url : String(input);
+      if (url.endsWith("/overview")) {
+        overviewRequested = true;
+        return mockJsonResponse({ detail: "Forbidden" }, 403);
+      }
+      if (url.endsWith("/auth/dev-login")) {
+        return mockJsonResponse({
+          access_token: "tok-inc",
+          user: { id: "u-inc", email: "new@inherit.local", display_name: "Incoming Dev" },
+        });
+      }
+      if (url.endsWith("/organizations")) {
+        return mockJsonResponse([{ id: "org-1", name: "PulseBridge", slug: "pulsebridge", role: "org_member" }]);
+      }
+      if (url.endsWith("/notifications")) {
+        return mockJsonResponse([]);
+      }
+      if (url.endsWith("/organizations/org-1/projects")) {
+        return mockJsonResponse([
+          {
+            id: "proj-1",
+            organization_id: "org-1",
+            name: "Telemetry",
+            slug: "telemetry",
+            description: "Metrics",
+            goals: "",
+            tech_stack: "FastAPI",
+            status: "active",
+            role: "incoming_member",
+          },
+        ]);
+      }
+      if (url.endsWith("/handovers")) {
+        return mockJsonResponse([
+          {
+            id: "ho-1",
+            title: "Telemetry Handover",
+            departing_user_id: "u-1",
+            created_by_user_id: "u-1",
+            status: "published",
+            current_version_number: 1,
+            created_at: "2026-01-01T00:00:00Z",
+          },
+        ]);
+      }
+      if (url.endsWith("/handovers/ho-1/onboarding")) {
+        return mockJsonResponse({
+          handover_id: "ho-1",
+          title: "Telemetry Handover",
+          version_id: "hv-1",
+          version_number: 1,
+          content: { project_context: "Telemetry pipeline", responsibilities: [], missing_knowledge: [] },
+          task_dispositions: [],
+          starter_plan: [],
+          day_1_plan: {
+            personalized_for_role: "incoming_member",
+            important_documentation: [],
+            immediate_blockers: [],
+            important_unanswered_questions: [],
+            relevant_repositories: [],
+            critical_code_areas: [],
+            coordination_contacts: [],
+          },
+          week_1_plan: { tasks_to_continue: [], suggested_checkpoints: [] },
+          access_grant: {
+            grant_id: "g-1",
+            expires_at: "2026-02-01T00:00:00Z",
+            is_temporary: true,
+            scope: {
+              handover_overview: true,
+              tasks: true,
+              decisions: false,
+              documents: true,
+              github: false,
+              assistant_qna: true,
+              exclude_private_conversations: true,
+            },
+          },
+          acknowledged: false,
+        });
+      }
+      return mockJsonResponse({ detail: "Not mocked: " + url }, 404);
+    });
+
+    render(<App />);
+    fireEvent.click(screen.getByRole("button", { name: /sign in \(dev auth\)/i }));
+    // Auto-routes incoming_member directly to Onboarding & shows Grant Scope badges without calling /overview
+    expect(await screen.findByText(/Incoming Member Onboarding Package/i)).toBeInTheDocument();
+    expect(overviewRequested).toBe(false);
+    expect(screen.getByText(/Granted Scope:/i)).toBeInTheDocument();
+    expect(screen.getByText(/private AI excluded/i)).toBeInTheDocument();
+    // Grouped navigation headings are rendered
+    expect(screen.getByText("Workspace")).toBeInTheDocument();
+    expect(screen.getByText("Knowledge & Code")).toBeInTheDocument();
+    expect(screen.getByText("Continuity & Handovers")).toBeInTheDocument();
+    // + New Org toggle opens org creation form with auto-slugification
+    fireEvent.click(screen.getByRole("button", { name: /new org/i }));
+    const orgInput = screen.getByPlaceholderText(/Organization name/i);
+    fireEvent.change(orgInput, { target: { value: "Acme Robotics Lab" } });
+    expect((screen.getByPlaceholderText(/Slug \(e\.g\., acme-robotics\)/i) as HTMLInputElement).value).toBe(
+      "acme-robotics-lab"
+    );
+  });
+
+  it("navigates to Tasks tab when clicking tasks_total, tasks_active, and tasks_blocked overview cards", async () => {
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const url = typeof input === "string" ? input : input instanceof Request ? input.url : String(input);
+      if (url.endsWith("/auth/dev-login")) {
+        return mockJsonResponse({
+          access_token: "tok-own",
+          user: { id: "u-own", email: "lead@inherit.local", display_name: "Lead" },
+        });
+      }
+      if (url.endsWith("/organizations")) {
+        return mockJsonResponse([{ id: "org-1", name: "PulseBridge", slug: "pulsebridge", role: "org_owner" }]);
+      }
+      if (url.endsWith("/notifications")) {
+        return mockJsonResponse([]);
+      }
+      if (url.endsWith("/organizations/org-1/projects")) {
+        return mockJsonResponse([
+          {
+            id: "proj-1",
+            organization_id: "org-1",
+            name: "Telemetry",
+            slug: "telemetry",
+            description: "Metrics",
+            goals: "",
+            tech_stack: "FastAPI",
+            status: "active",
+            role: "project_owner",
+          },
+        ]);
+      }
+      if (url.endsWith("/overview")) {
+        return mockJsonResponse({
+          project: { name: "Telemetry", description: "Metrics", tech_stack: "FastAPI", your_role: "project_owner" },
+          counts: {
+            tasks_total: 4,
+            tasks_active: 2,
+            tasks_blocked: 1,
+            decisions: 3,
+            open_questions: 1,
+            documents: 2,
+          },
+        });
+      }
+      if (url.endsWith("/conversations")) {
+        return mockJsonResponse([]);
+      }
+      if (url.endsWith("/tasks")) {
+        return mockJsonResponse([]);
+      }
+      if (url.endsWith("/members")) {
+        return mockJsonResponse([]);
+      }
+      return mockJsonResponse({ detail: "Not mocked: " + url }, 404);
+    });
+
+    render(<App />);
+    fireEvent.click(screen.getByRole("button", { name: /sign in \(dev auth\)/i }));
+    expect(await screen.findByText("Telemetry")).toBeInTheDocument();
+
+    for (const label of [/tasks total/i, /tasks active/i, /tasks blocked/i]) {
+      const cardBtn = await screen.findByRole("button", { name: label });
+      fireEvent.click(cardBtn);
+      expect(await screen.findByPlaceholderText(/New task title/i)).toBeInTheDocument();
+      fireEvent.click(screen.getByRole("button", { name: /^overview$/i }));
+      expect(await screen.findByText(/Shared Continuity Discussions/i)).toBeInTheDocument();
+    }
+  });
 });
