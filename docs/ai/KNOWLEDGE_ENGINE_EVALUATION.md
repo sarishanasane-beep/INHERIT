@@ -89,3 +89,20 @@ Executed via `backend/app/ai/evaluation.py::run_github_contribution_evaluation_b
 - `abstention_correctness_rate`: `1.0`
 
 See [GITHUB_INTELLIGENCE_EVALUATION.md](GITHUB_INTELLIGENCE_EVALUATION.md) for the complete 20-case breakdown, metrics, and synthetic limitations.
+
+## 6. Prompt 16 — 25-Category Member Cards, Handover & Onboarding Benchmark
+Executed via `backend/app/ai/evaluation.py::run_handover_onboarding_evaluation_benchmark` and `backend/tests/test_prompt16_handover_onboarding.py` using synthetic project fixtures, real FastAPI `TestClient` routes, and `MockAIProvider` (`total_cases=25`, `passed_cases=25`, `synthetic=True`, `semantic_support_proven=False`):
+
+- `citation_validity_rate`: `1.0`
+- `source_authorization_correctness`: `1.0`
+- `unsupported_claim_rate`: `0.0`
+- `abstention_correctness_rate`: `1.0`
+- `contradiction_preservation_rate`: `1.0`
+- `handover_completeness_rate`: `1.0`
+- `task_disposition_correctness`: `1.0`
+- `cross_tenant_leakage_count`: `0`
+- `private_data_leakage_count`: `0`
+- `approval_version_integrity`: `true`
+- `access_expiry_correctness`: `true`
+
+See [HANDOVER_ONBOARDING_EVALUATION.md](HANDOVER_ONBOARDING_EVALUATION.md) for the complete 25-case breakdown and synthetic evaluation caveats.

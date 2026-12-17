@@ -44,6 +44,27 @@ class Handover(Base, UUIDPrimaryKeyMixin, TimestampMixin, OrganizationOwnedMixin
         String(36), ForeignKey("users.id", ondelete="RESTRICT"), nullable=False
     )
     title: Mapped[str] = mapped_column(String(300), nullable=False)
+    handover_reason: Mapped[str] = mapped_column(
+        String(64), default="leaving_project", server_default="leaving_project", nullable=False
+    )  # leaving_project | role_change | ownership_transfer
+    expected_transition_date: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    incoming_user_id: Mapped[str | None] = mapped_column(
+        String(36), ForeignKey("users.id", ondelete="SET NULL"), nullable=True
+    )
+    reviewer_user_id: Mapped[str | None] = mapped_column(
+        String(36), ForeignKey("users.id", ondelete="SET NULL"), nullable=True
+    )
+    relevant_responsibilities_json: Mapped[str] = mapped_column(
+        Text, default="[]", server_default="[]", nullable=False
+    )
+    initiator_notes: Mapped[str] = mapped_column(
+        Text, default="", server_default="", nullable=False
+    )
+    onboarding_adjustments_json: Mapped[str] = mapped_column(
+        Text, default="{}", server_default="{}", nullable=False
+    )
     current_version_number: Mapped[int] = mapped_column(Integer, default=1, nullable=False)
     status: Mapped[str] = mapped_column(String(48), default="draft", nullable=False)
 
@@ -73,6 +94,16 @@ class HandoverVersion(Base, UUIDPrimaryKeyMixin, TimestampMixin, OrganizationOwn
     status: Mapped[str] = mapped_column(String(48), default="draft", nullable=False)
     is_immutable: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
     change_summary: Mapped[str] = mapped_column(Text, default="", nullable=False)
+    review_notes: Mapped[str] = mapped_column(Text, default="", server_default="", nullable=False)
+    reviewed_by_user_id: Mapped[str | None] = mapped_column(
+        String(36), ForeignKey("users.id", ondelete="SET NULL"), nullable=True
+    )
+    submitted_for_review_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    onboarding_plan_json: Mapped[str] = mapped_column(
+        Text, default="{}", server_default="{}", nullable=False
+    )
 
 
 class HandoverItem(Base, UUIDPrimaryKeyMixin, TimestampMixin, OrganizationOwnedMixin):
@@ -102,6 +133,21 @@ class HandoverItem(Base, UUIDPrimaryKeyMixin, TimestampMixin, OrganizationOwnedM
     rationale: Mapped[str] = mapped_column(Text, default="", nullable=False)
     decided_by_user_id: Mapped[str] = mapped_column(
         String(36), ForeignKey("users.id", ondelete="RESTRICT"), nullable=False
+    )
+    proposed_owner_user_id: Mapped[str | None] = mapped_column(
+        String(36), ForeignKey("users.id", ondelete="SET NULL"), nullable=True
+    )
+    ownership_confirmed: Mapped[bool] = mapped_column(
+        Boolean, default=False, server_default="false", nullable=False
+    )
+    ownership_transferred_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    required_next_action: Mapped[str] = mapped_column(
+        Text, default="", server_default="", nullable=False
+    )
+    supporting_source_ids_json: Mapped[str] = mapped_column(
+        Text, default="[]", server_default="[]", nullable=False
     )
 
 
@@ -160,6 +206,10 @@ class HandoverAccessGrant(Base, UUIDPrimaryKeyMixin, TimestampMixin, Organizatio
     )
     expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     revoked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    scope_json: Mapped[str] = mapped_column(Text, default="{}", server_default="{}", nullable=False)
+    expiry_notified_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
 
 
 class HandoverAcknowledgement(Base, UUIDPrimaryKeyMixin, TimestampMixin, OrganizationOwnedMixin):

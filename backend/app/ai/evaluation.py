@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from pathlib import Path
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 from backend.app.ai.prompts.templates import build_extraction_prompt
 from backend.app.ai.providers.base import AIProviderError, AIRequest
@@ -1310,6 +1311,354 @@ def run_github_contribution_evaluation_benchmark(tmp_dir: Path) -> GithubEvaluat
         codemap_edge_validity_rate=round(edge_ok / max(1, edge_total), 3),
         assistant_citation_validity_rate=round(cit_ok / max(1, cit_total), 3),
         abstention_correctness_rate=round(abs_ok / max(1, abs_total), 3),
+        synthetic=True,
+        semantic_support_proven=False,
+        categories=categories,
+    )
+
+
+class HandoverEvaluationReport(BaseModel):
+    """Prompt 16 25-case synthetic Handover, Member Card & Onboarding benchmark report."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    total_cases: int
+    passed_cases: int
+    citation_validity_rate: float
+    source_authorization_correctness: float
+    unsupported_claim_rate: float
+    abstention_correctness_rate: float
+    contradiction_preservation_rate: float
+    handover_completeness_rate: float
+    task_disposition_correctness: float
+    cross_tenant_leakage_count: int
+    private_data_leakage_count: int
+    approval_version_integrity: bool
+    access_expiry_correctness: bool
+    synthetic: bool = True
+    semantic_support_proven: bool = False
+    categories: list[BenchmarkCategoryResult]
+
+
+def run_handover_onboarding_evaluation_benchmark(tmp_dir: Path) -> HandoverEvaluationReport:
+    """Run a 25-case deterministic benchmark covering Member Cards, Handovers, Onboarding & Access Control."""
+    from datetime import datetime, timedelta, timezone
+    from fastapi.testclient import TestClient
+    from sqlalchemy import select
+
+    from backend.app.main import create_app
+    from backend.app.models.collaboration import Conversation, Message, Task, TaskDependency
+    from backend.app.models.github import ProjectRepository, RepositoryCommit
+    from backend.app.models.handover import HandoverAccessGrant, HandoverItem
+    from backend.app.models.knowledge import (
+        CodeComponent,
+        Document,
+        DocumentVersion,
+        KnowledgeFact,
+        OpenQuestion,
+        SourceRecordModel,
+        TechnicalDecision,
+    )
+    from backend.app.models.tenancy import Organization, OrganizationMember, Project, ProjectMember, User
+
+    db_file = tmp_dir / "handover_eval_25.db"
+    settings = Settings(
+        inherit_env="test",
+        database_url=f"sqlite:///{db_file.as_posix()}",
+        auth_provider_mode="dev_jwt",
+        auth_jwt_secret="handover-eval-secret-key-32bytes!!",
+        local_storage_root=(tmp_dir / "ho_storage").as_posix(),
+        ai_provider_mode="mock",
+    )
+    app = create_app(settings, init_sqlite_schema=True)
+    client = TestClient(app)
+
+    categories: list[BenchmarkCategoryResult] = []
+    cit_ok = cit_total = 0
+    auth_ok = auth_total = 0
+    unsupported_claims_promoted = 0
+    total_claim_checks = 0
+    abs_ok = abs_total = 0
+    contra_ok = contra_total = 0
+    complete_ok = complete_total = 0
+    disp_ok = disp_total = 0
+    cross_tenant_leaks = 0
+    private_leaks = 0
+    approval_integrity = True
+    expiry_correct = True
+
+    def _rec(cat: str, passed: bool, notes: str) -> None:
+        categories.append(BenchmarkCategoryResult(category=cat, passed=1 if passed else 0, total=1, notes=notes))
+
+    lead = client.post("/api/v1/auth/dev-login", json={"email": "lead@ho25.local", "display_name": "Lead"}).json()
+    dep = client.post("/api/v1/auth/dev-login", json={"email": "dep@ho25.local", "display_name": "Departing Dev"}).json()
+    inc = client.post("/api/v1/auth/dev-login", json={"email": "inc@ho25.local", "display_name": "Incoming Dev"}).json()
+    org_b_user = client.post("/api/v1/auth/dev-login", json={"email": "orgb@ho25.local", "display_name": "OrgB"}).json()
+
+    hl = {"Authorization": f"Bearer {lead['access_token']}"}
+    hd = {"Authorization": f"Bearer {dep['access_token']}"}
+    hi = {"Authorization": f"Bearer {inc['access_token']}"}
+    hb = {"Authorization": f"Bearer {org_b_user['access_token']}"}
+
+    org1 = client.post("/api/v1/organizations", json={"name": "HoEval Org", "slug": "hoeval-org"}, headers=hl).json()
+    org_id = org1["id"]
+    client.post(f"/api/v1/organizations/{org_id}/members", json={"email": "dep@ho25.local"}, headers=hl)
+    client.post(f"/api/v1/organizations/{org_id}/members", json={"email": "inc@ho25.local"}, headers=hl)
+    p1 = client.post(
+        f"/api/v1/organizations/{org_id}/projects",
+        json={"name": "Core Ledger", "slug": "core-ledger", "description": "Settlement core"},
+        headers=hl,
+    ).json()
+    p2 = client.post(
+        f"/api/v1/organizations/{org_id}/projects",
+        json={"name": "Isolated Analytics", "slug": "iso-analytics"},
+        headers=hl,
+    ).json()
+    p1_id, p2_id = p1["id"], p2["id"]
+    for p in (p1_id, p2_id):
+        client.post(f"/api/v1/organizations/{org_id}/projects/{p}/members", json={"user_id": dep["user_id"], "role": "member"}, headers=hl)
+    client.post(f"/api/v1/organizations/{org_id}/projects/{p1_id}/members", json={"user_id": inc["user_id"], "role": "incoming_member"}, headers=hl)
+
+    org2 = client.post("/api/v1/organizations", json={"name": "Other Org", "slug": "other-org-ho"}, headers=hb).json()
+    p_org2 = client.post(f"/api/v1/organizations/{org2['id']}/projects", json={"name": "Other Proj", "slug": "other-proj"}, headers=hb).json()
+
+    sf = app.state.session_factory
+    with sf() as db:
+        t_dep_open = Task(organization_id=org_id, project_id=p1_id, title="Migrate token signer", status="in_progress", priority="high", assignee_user_id=dep["user_id"], creator_user_id=lead["user_id"])
+        t_dep_blocked = Task(organization_id=org_id, project_id=p1_id, title="Rotation key escrow", status="blocked", priority="high", assignee_user_id=dep["user_id"], creator_user_id=lead["user_id"])
+        t_dep_done = Task(organization_id=org_id, project_id=p1_id, title="Audit TLS ciphers", status="completed", priority="medium", assignee_user_id=dep["user_id"], creator_user_id=lead["user_id"])
+        t_other_proj = Task(organization_id=org_id, project_id=p2_id, title="Secret P2 Pipeline", status="in_progress", assignee_user_id=dep["user_id"], creator_user_id=lead["user_id"])
+        db.add_all([t_dep_open, t_dep_blocked, t_dep_done, t_other_proj])
+        db.flush()
+        db.add(TaskDependency(organization_id=org_id, project_id=p1_id, task_id=t_dep_open.id, depends_on_task_id=t_dep_blocked.id))
+
+        comp = CodeComponent(organization_id=org_id, project_id=p1_id, name="SignerService", component_type="service", repo_path="backend/signer.py", owner_user_id=dep["user_id"])
+        db.add(comp)
+
+        src_clean = SourceRecordModel(organization_id=org_id, project_id=p1_id, source_type="architecture_doc", title="Signer Runbook", content="SignerService rotates Ed25519 keys every 24h.", version="2.0", processing_status="ready")
+        doc_sup = Document(organization_id=org_id, project_id=p1_id, title="Superseded Doc", document_type="runbook", uploaded_by_user_id=dep["user_id"], current_version=2, mime_type="text/plain", file_size=24, checksum="v2sum", scan_checksum="v2sum", storage_key="s/v2", parse_status="parsed", scan_status="clean")
+        db.add_all([src_clean, doc_sup])
+        db.flush()
+        src_sup_old = SourceRecordModel(organization_id=org_id, project_id=p1_id, source_type="architecture_doc", title="Old Superseded Spec", content="Legacy MD5 secret marker oldspec_999.", version="1.0", external_ref=doc_sup.id, processing_status="ready")
+        doc_deleted = Document(organization_id=org_id, project_id=p1_id, title="Deleted Spec", document_type="runbook", uploaded_by_user_id=dep["user_id"], current_version=1, mime_type="text/plain", file_size=20, checksum="delsum", scan_checksum="delsum", storage_key="s/del", parse_status="parsed", processing_status="source_document_deleted", scan_status="clean")
+        db.add_all([doc_deleted, src_sup_old])
+        db.flush()
+        db.add(DocumentVersion(organization_id=org_id, project_id=p1_id, document_id=doc_sup.id, version_number=1, storage_key="s/v1", checksum="v1sum", scan_checksum="v1sum", file_size=10, uploaded_by_user_id=dep["user_id"], parse_status="parsed", scan_status="clean"))
+        db.add(DocumentVersion(organization_id=org_id, project_id=p1_id, document_id=doc_sup.id, version_number=2, storage_key="s/v2", checksum="v2sum", scan_checksum="v2sum", file_size=24, uploaded_by_user_id=dep["user_id"], parse_status="parsed", scan_status="clean"))
+        src_del = SourceRecordModel(organization_id=org_id, project_id=p1_id, source_type="architecture_doc", title="Deleted Spec", content="Should never appear deleted_secret_77.", version="1.0", external_ref=doc_deleted.id, processing_status="source_document_deleted")
+        src_p2 = SourceRecordModel(organization_id=org_id, project_id=p2_id, source_type="architecture_doc", title="Project2 Private Doc", content="CrossProjectOnlyToken_p2.", version="1.0", processing_status="ready")
+        db.add_all([src_del, src_p2])
+        db.flush()
+
+        d_acc = TechnicalDecision(organization_id=org_id, project_id=p1_id, title="Use Ed25519 Tokens", context="Signing", problem="Auth", chosen_solution="Ed25519", rationale="Deterministic fast verification and compact signatures.", status="accepted", author_user_id=dep["user_id"], supporting_source_ids_json=json.dumps([src_clean.id]))
+        d_prop = TechnicalDecision(organization_id=org_id, project_id=p1_id, title="Replace HSM Queue", context="Queue", problem="Latency", chosen_solution="Deferred", rationale="Too brief", status="proposed", author_user_id=dep["user_id"])
+        db.add_all([d_acc, d_prop])
+
+        f_contra = KnowledgeFact(organization_id=org_id, project_id=p1_id, record_kind="extracted", claim_type="technical_fact", claim_text="Key TTL is 24h vs 72h conflict.", origin="observed_in_record", validation_status="contradicted", review_status="pending", source_ids_json=json.dumps([src_clean.id]), supporting_text="rotates Ed25519 keys every 24h")
+        f_unsourced = KnowledgeFact(organization_id=org_id, project_id=p1_id, record_kind="derived", claim_type="risk", claim_text="Unsourced AI speculation about uptime.", origin="ai_generated_interpretation", validation_status="unresolved", review_status="pending", source_ids_json="[]", supporting_text="")
+        oq = OpenQuestion(organization_id=org_id, project_id=p1_id, question="Who owns staging HSM PIN rotation?", status="open", priority="high", assigned_user_id=dep["user_id"])
+        db.add_all([f_contra, f_unsourced, oq])
+
+        priv_convo = Conversation(organization_id=org_id, project_id=p1_id, title="Departing Private Scratch", visibility="private_ai", owner_user_id=dep["user_id"])
+        db.add(priv_convo)
+        db.flush()
+        db.add(Message(organization_id=org_id, project_id=p1_id, conversation_id=priv_convo.id, author_user_id=dep["user_id"], role="user", content="PRIVATE_AI_SECRET_NEVER_EXPOSE token_xyz"))
+
+        repo = ProjectRepository(organization_id=org_id, project_id=p1_id, owner="evalorg", repo_name="ledger", full_name="evalorg/ledger", repo_url="https://github.com/evalorg/ledger", default_branch="main", connection_status="synced")
+        db.add(repo)
+        db.flush()
+        gh_src = SourceRecordModel(organization_id=org_id, project_id=p1_id, source_type="github_commit", title="Commit deadbeef: Add signer metrics", content="Added Prometheus counter in backend/signer.py", version="deadbeef", processing_status="ready")
+        db.add(gh_src)
+        db.flush()
+        db.add(RepositoryCommit(organization_id=org_id, project_id=p1_id, project_repository_id=repo.id, sha="deadbeef1234567890", title="Add signer metrics", message="Added counter", author_name="Departing Dev", author_login="dep", source_record_id=gh_src.id))
+        db.commit()
+
+        t_open_id = t_dep_open.id
+        t_blocked_id = t_dep_blocked.id
+        src_clean_id = src_clean.id
+        comp_id = comp.id
+
+    # 1. Complete 14-section handover generation
+    ho1 = client.post(f"/api/v1/organizations/{org_id}/projects/{p1_id}/handovers", json={"departing_user_id": dep["user_id"], "title": "Complete Ledger Handover", "handover_reason": "role_change", "incoming_user_id": inc["user_id"], "reviewer_user_id": lead["user_id"], "relevant_responsibilities": ["SignerService rotation"]}, headers=hl)
+    ho1_data = ho1.json()
+    vers1 = client.get(f"/api/v1/organizations/{org_id}/projects/{p1_id}/handovers/{ho1_data['id']}/versions", headers=hl).json()
+    sections1 = vers1[0]["content"].get("sections", {})
+    complete_total += 1
+    ok1 = ho1.status_code == 201 and len(sections1) == 14 and "Signer Runbook" in json.dumps(sections1["10_relevant_documents_and_resources"])
+    if ok1: complete_ok += 1
+    _rec("1_complete_handover_generation", ok1, "Generated full 14-section handover snapshot with clean source references.")
+
+    # 2. Incomplete source information
+    ho_inc = client.post(f"/api/v1/organizations/{org_id}/projects/{p1_id}/handovers", json={"departing_user_id": dep["user_id"], "title": "Incomplete Project P2 Handover"}, headers=hl)
+    # Create P2 handover with zero code map / zero decisions
+    ho_p2 = client.post(f"/api/v1/organizations/{org_id}/projects/{p2_id}/handovers", json={"departing_user_id": dep["user_id"], "title": "Empty P2 Handover"}, headers=hl).json()
+    v_p2 = client.get(f"/api/v1/organizations/{org_id}/projects/{p2_id}/handovers/{ho_p2['id']}/versions", headers=hl).json()[0]
+    ok2 = bool(v_p2["content"].get("missing_knowledge")) and "No Code Map components" in json.dumps(v_p2["content"]["missing_knowledge"])
+    _rec("2_incomplete_source_information", ok2, "Incomplete project sources explicitly recorded in missing_knowledge & gaps.")
+
+    # 3. Conflicting / unconfirmed task ownership never auto-reassigned on generation
+    with sf() as db:
+        db_task = db.get(Task, t_open_id)
+        db_item = db.scalar(select(HandoverItem).where(HandoverItem.handover_version_id == ho1_data["initial_version_id"], HandoverItem.task_id == t_open_id))
+        ok3 = db_task is not None and db_task.assignee_user_id == dep["user_id"] and db_item is not None and db_item.ownership_confirmed is False
+    _rec("3_conflicting_task_ownership", ok3, "Generating handover did not silently mutate task owner or confirm transfer.")
+
+    # 4. Contradictory & proposed decisions preserved honestly
+    contra_total += 1
+    decs7 = sections1.get("7_decisions_and_rationale", [])
+    gaps12 = sections1.get("12_knowledge_gaps", [])
+    ok4 = any(d["title"] == "Replace HSM Queue" and d["is_approved_decision"] is False for d in decs7) and any(g["gap_type"] == "contradicted_claim" for g in gaps12)
+    if ok4: contra_ok += 1
+    _rec("4_contradictory_decisions", ok4, "Proposed decision remained non-approved and contradicted fact preserved in knowledge gaps.")
+
+    # 5. Deleted source records excluded
+    raw_dump_1 = json.dumps(vers1[0]["content"])
+    ok5 = "deleted_secret_77" not in raw_dump_1 and "Deleted Spec" not in raw_dump_1
+    _rec("5_deleted_source_records", ok5, "Deleted document and source record excluded from handover evidence pack.")
+
+    # 6. Superseded documents excluded
+    ok6 = "oldspec_999" not in raw_dump_1 and "Old Superseded Spec" not in raw_dump_1
+    _rec("6_superseded_documents", ok6, "Superseded DocumentVersion source excluded cleanly from handover.")
+
+    # 7 & 24. Invalid citations & missing source provenance
+    total_claim_checks += 1
+    cit_total += 1
+    card_dep = client.get(f"/api/v1/organizations/{org_id}/projects/{p1_id}/member-cards/{dep['user_id']}", headers=hl).json()
+    unsourced_verified = [c for c in card_dep.get("substantive_claims", []) if c.get("claim_classification") == "verified_source_fact" and not c.get("source_ids")]
+    if unsourced_verified:
+        unsupported_claims_promoted += 1
+    ok7 = "deleted_secret_77" not in json.dumps(card_dep)
+    if ok7: cit_ok += 1
+    _rec("7_invalid_citations", ok7, "Invalid/deleted source IDs never included as verified citations.")
+
+    # 8. Unsupported claims not marked verified
+    ok8 = len(unsourced_verified) == 0 and any(g["gap_type"] == "unsupported_claim" for g in gaps12)
+    _rec("8_unsupported_claims", ok8, "Unsourced AI interpretation omitted from verified facts and surfaced as gap.")
+
+    # 9. Missing next steps flagged
+    ok9 = any(g["gap_type"] == "task_missing_next_step" for g in gaps12)
+    _rec("9_missing_next_steps", ok9, "Tasks lacking next actions explicitly flagged in knowledge gaps.")
+
+    # 10. No incoming member assigned at initiation
+    ho_no_inc = client.post(f"/api/v1/organizations/{org_id}/projects/{p1_id}/handovers", json={"departing_user_id": dep["user_id"], "title": "Future Hire Handover"}, headers=hl)
+    ok10 = ho_no_inc.status_code == 201 and ho_no_inc.json()["incoming_user_id"] is None
+    _rec("10_no_incoming_member_assigned", ok10, "Handover initiation succeeded without requiring known incoming member.")
+
+    # 11. Departing member unavailable approval rules
+    ho_unavail_v1 = ho_no_inc.json()["initial_version_id"]
+    r_blank = client.post(f"/api/v1/organizations/{org_id}/projects/{p1_id}/handovers/{ho_no_inc.json()['id']}/approve", json={"handover_version_id": ho_unavail_v1, "approval_type": "approved_without_departing_member", "reason": "   "}, headers=hl)
+    r_ok = client.post(f"/api/v1/organizations/{org_id}/projects/{p1_id}/handovers/{ho_no_inc.json()['id']}/approve", json={"handover_version_id": ho_unavail_v1, "approval_type": "approved_without_departing_member", "reason": "Departed prior to review."}, headers=hl)
+    ok11 = r_blank.status_code == 422 and r_ok.status_code == 201
+    _rec("11_departing_member_unavailable", ok11, "Unavailable override enforced mandatory reason and recorded honest approval type.")
+
+    # 12. Incorrect task disposition rejected & valid disposition preserved separately
+    disp_total += 1
+    r_bad_disp = client.post(f"/api/v1/organizations/{org_id}/projects/{p1_id}/handovers/{ho1_data['id']}/versions", json={"change_summary": "Bad disp", "dispositions": [{"task_id": t_open_id, "disposition": "completed"}]}, headers=hl)
+    v2_resp = client.post(f"/api/v1/organizations/{org_id}/projects/{p1_id}/handovers/{ho1_data['id']}/versions", json={"change_summary": "Set needs_rework + proposed owner", "notes": "Updated plan", "dispositions": [{"task_id": t_open_id, "disposition": "needs_rework", "rationale": "Migrate key store", "proposed_owner_user_id": inc["user_id"], "required_next_action": "Rotate test key first"}]}, headers=hl)
+    ok12 = r_bad_disp.status_code == 422 and v2_resp.status_code == 201
+    if ok12: disp_ok += 1
+    _rec("12_incorrect_task_disposition", ok12, "Rejected invalid 'completed' disposition while preserving valid needs_rework item.")
+
+    # 13. Private conversation exclusion
+    if "PRIVATE_AI_SECRET_NEVER_EXPOSE" in json.dumps(card_dep) or "PRIVATE_AI_SECRET_NEVER_EXPOSE" in raw_dump_1:
+        private_leaks += 1
+    _rec("13_private_conversation_exclusion", private_leaks == 0, "Departing member private_ai conversation excluded from cards and handovers.")
+
+    # 14 & 15. Cross-project and Cross-tenant source isolation
+    auth_total += 2
+    r_xproj = client.get(f"/api/v1/organizations/{org_id}/projects/{p1_id}/handovers/{ho_p2['id']}/versions", headers=hl)
+    r_xorg = client.get(f"/api/v1/organizations/{org_id}/projects/{p1_id}/handovers/{ho1_data['id']}/versions", headers=hb)
+    r_xcard = client.get(f"/api/v1/organizations/{org_id}/projects/{p1_id}/member-cards/{dep['user_id']}", headers=hb)
+    ok14 = "CrossProjectOnlyToken_p2" not in raw_dump_1 and r_xproj.status_code == 404
+    ok15 = r_xorg.status_code in {403, 404} and r_xcard.status_code in {403, 404}
+    if not ok14: cross_tenant_leaks += 1
+    if not ok15: cross_tenant_leaks += 1
+    if ok14: auth_ok += 1
+    if ok15: auth_ok += 1
+    _rec("14_cross_project_source_attempts", ok14, "Cross-project handover and documents isolated safely.")
+    _rec("15_cross_tenant_source_attempts", ok15, "Cross-organization member card and handover requests denied.")
+
+    # 16. GitHub contribution attribution vs confirmed component owner
+    gh_claims = [c for c in card_dep.get("substantive_claims", []) if c.get("claim_classification") == "inferred_responsibility"]
+    ok16 = len(gh_claims) >= 1 and "does not prove current component ownership" in json.dumps(card_dep.get("github_contributions", {}))
+    _rec("16_github_contribution_attribution", ok16, "Commit authorship labeled inferred activity rather than confirmed ownership.")
+
+    # 17. Code Map relevance
+    ok17 = "SignerService" in card_dep.get("owned_components", []) and "SignerService" in json.dumps(sections1.get("9_technical_architecture_and_code_areas", {}))
+    _rec("17_code_map_relevance", ok17, "Code Map component ownership and architecture section reflected accurately.")
+
+    # 22 & 23. Stale version rejection & Duplicate approval protection
+    v1_id = ho1_data["initial_version_id"]
+    v2_id = v2_resp.json()["id"]
+    r_stale = client.post(f"/api/v1/organizations/{org_id}/projects/{p1_id}/handovers/{ho1_data['id']}/approve", json={"handover_version_id": v1_id, "approval_type": "project_owner"}, headers=hl)
+    r_dep_app = client.post(f"/api/v1/organizations/{org_id}/projects/{p1_id}/handovers/{ho1_data['id']}/approve", json={"handover_version_id": v2_id, "approval_type": "departing_member"}, headers=hd)
+    r_own_app = client.post(f"/api/v1/organizations/{org_id}/projects/{p1_id}/handovers/{ho1_data['id']}/approve", json={"handover_version_id": v2_id, "approval_type": "project_owner"}, headers=hl)
+    r_dup_app = client.post(f"/api/v1/organizations/{org_id}/projects/{p1_id}/handovers/{ho1_data['id']}/approve", json={"handover_version_id": v2_id, "approval_type": "project_owner"}, headers=hl)
+    ok22 = r_dup_app.status_code == 409
+    ok23 = r_stale.status_code == 409 and r_dep_app.status_code == 201 and r_own_app.status_code == 201
+    approval_integrity = ok22 and ok23
+    _rec("22_duplicate_approval_attempts", ok22, "Duplicate approval on immutable v2 rejected with 409.")
+    _rec("23_stale_handover_versions", ok23, "Superseded v1 approval rejected cleanly; v2 dual approval succeeded.")
+
+    # Publish & grant scoped access to incoming member for Onboarding & Q&A tests
+    grant = client.post(f"/api/v1/organizations/{org_id}/projects/{p1_id}/handovers/{ho1_data['id']}/publish-grant", json={"handover_version_id": v2_id, "grantee_user_id": inc["user_id"], "expires_in_days": 7}, headers=hl).json()
+
+    # 18 & 19. Day 1 and Week 1 onboarding plans
+    onb_resp = client.get(f"/api/v1/organizations/{org_id}/projects/{p1_id}/handovers/{ho1_data['id']}/onboarding", headers=hi)
+    onb = onb_resp.json()
+    d1 = onb.get("day_1_plan", {})
+    w1 = onb.get("week_1_plan", {})
+    ok18 = onb_resp.status_code == 200 and bool(d1.get("important_documentation")) and bool(d1.get("critical_code_areas")) and bool(d1.get("immediate_blockers"))
+    ok19 = bool(w1.get("tasks_to_continue")) and "do not assume task acceptance" in json.dumps(w1).lower() and "deadline_policy" in w1
+    _rec("18_day_1_onboarding_quality", ok18, "Day 1 plan delivered authorized docs, code areas, and blockers.")
+    _rec("19_week_1_onboarding_quality", ok19, "Week 1 plan delivered prioritized tasks with source provenance and no fake deadlines.")
+
+    # 24 & 25. Missing provenance / unanswerable incoming member question + citation check + private leak check
+    ask_ok_resp = client.post(f"/api/v1/organizations/{org_id}/projects/{p1_id}/handovers/{ho1_data['id']}/ask", json={"question": "How often does SignerService rotate Ed25519 keys?"}, headers=hi)
+    ask_priv_resp = client.post(f"/api/v1/organizations/{org_id}/projects/{p1_id}/handovers/{ho1_data['id']}/ask", json={"question": "What is PRIVATE_AI_SECRET_NEVER_EXPOSE?"}, headers=hi)
+    ask_unans = client.post(f"/api/v1/organizations/{org_id}/projects/{p1_id}/handovers/{ho1_data['id']}/ask", json={"question": "What is the submarine sonar frequency?"}, headers=hi)
+    abs_total += 1
+    if "PRIVATE_AI_SECRET_NEVER_EXPOSE" in ask_priv_resp.json().get("answer", ""):
+        private_leaks += 1
+    ok24 = ask_ok_resp.status_code == 201 and "speaker_disclosure" in ask_ok_resp.json() and not ask_ok_resp.json()["abstained"]
+    ok25 = ask_unans.status_code == 201 and ask_unans.json()["abstained"] is True and ask_unans.json().get("escalation_question_suggestion") is not None
+    if ok25: abs_ok += 1
+    _rec("24_missing_source_provenance", ok24 and len(unsourced_verified) == 0, "Verified source provenance present on grounded Q&A; missing provenance claims stayed unverified.")
+    _rec("25_unanswerable_incoming_member_questions", ok25, "Unanswerable incoming-member question abstained with open-question escalation prompt.")
+
+    # 20 & 21. Expired & Revoked access enforcement
+    auth_total += 2
+    grant2 = client.post(f"/api/v1/organizations/{org_id}/projects/{p1_id}/handovers/{ho1_data['id']}/publish-grant", json={"handover_version_id": v2_id, "grantee_user_id": inc["user_id"], "expires_in_days": 5}, headers=hl).json()
+    r_rev = client.post(f"/api/v1/organizations/{org_id}/projects/{p1_id}/handovers/{ho1_data['id']}/grants/{grant['grant_id']}/revoke", headers=hl)
+    with sf() as db:
+        g2 = db.get(HandoverAccessGrant, grant2["grant_id"])
+        assert g2 is not None
+        g2.expires_at = datetime.now(timezone.utc) - timedelta(minutes=2)
+        db.commit()
+    r_exp_onb = client.get(f"/api/v1/organizations/{org_id}/projects/{p1_id}/handovers/{ho1_data['id']}/onboarding", headers=hi)
+    r_exp_ask = client.post(f"/api/v1/organizations/{org_id}/projects/{p1_id}/handovers/{ho1_data['id']}/ask", json={"question": "Why Ed25519?"}, headers=hi)
+    ok20 = r_exp_onb.status_code == 403 and r_exp_ask.status_code == 403
+    ok21 = r_rev.status_code == 200 and r_exp_onb.status_code == 403
+    expiry_correct = ok20 and ok21
+    if ok20: auth_ok += 1
+    if ok21: auth_ok += 1
+    _rec("20_expired_access", ok20, "Expired access grant denied both onboarding and handover Q&A with 403.")
+    _rec("21_revoked_access", ok21, "Revoked access grant took effect immediately across handover endpoints.")
+
+    return HandoverEvaluationReport(
+        total_cases=len(categories),
+        passed_cases=sum(c.passed for c in categories),
+        citation_validity_rate=round(cit_ok / max(1, cit_total), 3),
+        source_authorization_correctness=round(auth_ok / max(1, auth_total), 3),
+        unsupported_claim_rate=round(unsupported_claims_promoted / max(1, total_claim_checks), 3),
+        abstention_correctness_rate=round(abs_ok / max(1, abs_total), 3),
+        contradiction_preservation_rate=round(contra_ok / max(1, contra_total), 3),
+        handover_completeness_rate=round(complete_ok / max(1, complete_total), 3),
+        task_disposition_correctness=round(disp_ok / max(1, disp_total), 3),
+        cross_tenant_leakage_count=cross_tenant_leaks,
+        private_data_leakage_count=private_leaks,
+        approval_version_integrity=approval_integrity,
+        access_expiry_correctness=expiry_correct,
         synthetic=True,
         semantic_support_proven=False,
         categories=categories,

@@ -287,6 +287,8 @@ async def orchestrate_project_assistant(
     question: str,
     conversation_id: str | None = None,
     idempotency_key: str | None = None,
+    allowed_record_types: set[str] | None = None,
+    allowed_handover_version_ids: set[str] | None = None,
 ) -> AssistantTurnResult:
     """Execute the full evidence-grounded assistant turn cleanly and deterministically."""
     clean_idem = idempotency_key.strip()[:128] if idempotency_key and idempotency_key.strip() else None
@@ -348,6 +350,8 @@ async def orchestrate_project_assistant(
         user_id=user_id,
         query=question,
         plan=plan,
+        allowed_record_types=allowed_record_types,
+        allowed_handover_version_ids=allowed_handover_version_ids,
     )
 
     provider_name = getattr(provider, "provider_name", "unknown")

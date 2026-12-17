@@ -471,6 +471,13 @@ export interface HandoverSummary {
   id: string;
   title: string;
   departing_user_id: string;
+  created_by_user_id?: string;
+  handover_reason?: string;
+  expected_transition_date?: string | null;
+  incoming_user_id?: string | null;
+  reviewer_user_id?: string | null;
+  relevant_responsibilities?: string[];
+  initiator_notes?: string;
   status: string;
   current_version_number: number;
   created_at: string;
@@ -482,14 +489,24 @@ export interface HandoverVersionItem {
   status: string;
   is_immutable: boolean;
   change_summary: string;
+  review_notes?: string;
+  reviewed_by_user_id?: string | null;
+  submitted_for_review_at?: string | null;
+  approved_without_departing_member?: boolean;
   content?: Record<string, unknown>;
   sources?: string[];
+  onboarding_plan?: Record<string, unknown>;
   items: Array<{
     id: string;
     task_id: string;
     task_status_snapshot: string;
     disposition: string;
     rationale?: string;
+    proposed_owner_user_id?: string | null;
+    ownership_confirmed?: boolean;
+    ownership_transferred_at?: string | null;
+    required_next_action?: string;
+    supporting_source_ids?: string[];
   }>;
   approvals: Array<{
     id: string;
@@ -508,6 +525,7 @@ export interface HandoverGrantItem {
   grantee_display_name: string;
   expires_at: string;
   revoked_at: string | null;
+  scope?: Record<string, boolean>;
   created_at: string;
 }
 
@@ -522,22 +540,147 @@ export interface OnboardingData {
     task_status_snapshot: string;
     disposition: string;
     rationale: string;
+    proposed_owner_user_id?: string | null;
+    ownership_confirmed?: boolean;
+    required_next_action?: string;
   }>;
   starter_plan: Array<{
     day: string;
     focus: string;
   }>;
+  day_1_plan?: {
+    personalized_for_role?: string;
+    project_overview?: Record<string, unknown>;
+    key_responsibilities?: unknown[];
+    important_documentation?: Array<{ document_id: string; title: string; why_it_matters: string; source_ids: string[] }>;
+    important_decisions?: Array<{ id: string; title: string; status: string; why_it_matters: string; source_ids: string[] }>;
+    relevant_repositories?: Array<{ id: string; full_name: string; default_branch: string }>;
+    critical_code_areas?: Array<{ id: string; name: string; repo_path?: string; component_type?: string }>;
+    active_tasks?: Array<{ task_id?: string; title?: string; status?: string }>;
+    immediate_blockers?: Array<{ task_id: string; title: string; status: string; unresolved_dependency_ids?: string[] }>;
+    coordination_contacts?: Array<{ user_id: string; display_name: string; role: string }>;
+    important_unanswered_questions?: Array<{ id: string; question: string; status: string }>;
+    adjusted_focus?: string[];
+  };
+  week_1_plan?: {
+    tasks_to_understand?: Array<Record<string, unknown>>;
+    tasks_to_continue?: Array<Record<string, unknown>>;
+    dependencies_to_resolve?: Array<Record<string, unknown>>;
+    architecture_areas_to_inspect?: Array<Record<string, unknown>>;
+    decisions_to_review?: Array<Record<string, unknown>>;
+    open_questions_to_investigate?: Array<Record<string, unknown>>;
+    knowledge_gaps_to_clarify?: Array<Record<string, unknown>>;
+    suggested_checkpoints?: string[];
+    adjusted_focus?: string[];
+    adjustment_notes?: string;
+    deadline_policy?: string;
+  };
+  onboarding_adjustments?: {
+    day_1_focus?: string[];
+    week_1_focus?: string[];
+    checkpoints?: string[];
+    notes?: string;
+  };
+  access_grant?: {
+    grant_id: string | null;
+    expires_at: string | null;
+    scope: Record<string, boolean>;
+    is_temporary: boolean;
+  };
+  approved_without_departing_member?: boolean;
+  approval_disclosure?: string | null;
   acknowledged: boolean;
+}
+
+export interface HandoverAskResponse {
+  handover_id: string;
+  conversation_id: string;
+  visibility: string;
+  message_id: string;
+  answer: string;
+  uncertainty_note?: string | null;
+  uncertainty_classification: string;
+  uncertainty_label: string;
+  abstained: boolean;
+  abstention_reason?: string | null;
+  claims: AssistantClaimItem[];
+  follow_up_questions: string[];
+  citations: AssistantCitation[];
+  evidence_count: number;
+  speaker_disclosure: string;
+  escalation_question_suggestion?: string | null;
 }
 
 export interface MemberKnowledgeCard {
   id: string;
   user_id: string;
+  display_name?: string;
+  project_role?: string;
   responsibilities: string[];
   owned_components: string[];
-  open_work: Array<{ task_id: string; title: string; status: string }>;
+  owned_component_details?: Array<{
+    id: string;
+    name: string;
+    component_type: string;
+    repo_path: string;
+    verification_status: string;
+  }>;
+  open_work: Array<{
+    task_id: string;
+    title: string;
+    status: string;
+    priority?: string;
+    due_date?: string | null;
+    is_overdue?: boolean;
+  }>;
+  completed_work?: Array<{ task_id: string; title: string; status: string }>;
+  created_tasks?: Array<{ task_id: string; title: string; status: string }>;
+  dependencies?: Array<{
+    task_id: string;
+    task_title: string;
+    depends_on_task_id: string;
+    depends_on_title: string;
+    depends_on_status: string;
+  }>;
+  decisions?: Array<{
+    id: string;
+    title: string;
+    status: string;
+    rationale_present: boolean;
+    supporting_source_ids: string[];
+  }>;
+  open_questions?: Array<{ id: string; question: string; status: string; priority: string }>;
+  documents?: Array<{ id: string; title: string; document_type: string }>;
+  shared_conversations?: Array<{ id: string; title: string; visibility: string }>;
+  github_contributions?: {
+    commits: Array<{ id: string; sha: string; title: string; author_login?: string | null; ownership_note?: string }>;
+    pull_requests: Array<{ id: string; pr_number: number; title: string; state: string }>;
+    code_relationships: Array<{ relationship_type: string; source_name: string; target_name: string; verification_status: string }>;
+  };
+  approved_handovers?: Array<{ id: string; title: string; status: string; version: number }>;
+  substantive_claims?: Array<{
+    statement: string;
+    claim_classification: string;
+    origin: string;
+    validation_status?: string;
+    source_ids: string[];
+    subject_id?: string;
+  }>;
+  knowledge_coverage?: {
+    strong_evidence_areas?: string[];
+    limited_evidence_areas?: string[];
+    responsibilities_without_backup?: string[];
+    unresolved_work_count?: number;
+    blocked_work_count?: number;
+    overdue_work_count?: number;
+    decisions_lacking_rationale?: Array<{ id: string; title: string; status: string; reason: string }>;
+    knowledge_requiring_transfer?: string[];
+    methodology?: string;
+  };
   supporting_source_ids: string[];
+  privacy_guarantee?: string;
   dispute_notes: string | null;
+  last_refreshed_at?: string | null;
   note: string;
 }
 

@@ -384,7 +384,10 @@ export function TeamMembersPanel({
   baseProjectPath,
   onError,
   onNotice,
-}: Pick<Props, "token" | "activeOrgId" | "baseProjectPath" | "onError" | "onNotice">) {
+  onInitiateHandover,
+}: Pick<Props, "token" | "activeOrgId" | "baseProjectPath" | "onError" | "onNotice"> & {
+  onInitiateHandover?: (userId: string) => void;
+}) {
   const qc = useQueryClient();
   const [inviteEmail, setInviteEmail] = useState("");
   const [inviteName, setInviteName] = useState("");
@@ -392,6 +395,7 @@ export function TeamMembersPanel({
   const [selectedUserId, setSelectedUserId] = useState("");
   const [projectRole, setProjectRole] = useState<"member" | "incoming_member" | "viewer" | "project_admin">("member");
   const [cardUserId, setCardUserId] = useState("");
+  const [disputeNote, setDisputeNote] = useState("");
 
   const orgMembersQuery = useQuery({
     queryKey: ["org-members", activeOrgId],
@@ -445,6 +449,22 @@ export function TeamMembersPanel({
       onNotice("Member assigned to project.");
       setSelectedUserId("");
       qc.invalidateQueries({ queryKey: ["project-members", baseProjectPath] });
+    },
+    onError: (err) => onError(err.message),
+  });
+
+  const disputeCardMut = useMutation({
+    mutationFn: () =>
+      apiRequest<MemberKnowledgeCard>(`${baseProjectPath}/member-cards/${cardUserId}/dispute`, {
+        method: "POST",
+        token,
+        body: JSON.stringify({ dispute_notes: disputeNote.trim() }),
+      }),
+    onSuccess: () => {
+      onError(null);
+      onNotice("Member card clarification note recorded.");
+      setDisputeNote("");
+      qc.invalidateQueries({ queryKey: ["member-card", baseProjectPath, cardUserId] });
     },
     onError: (err) => onError(err.message),
   });
@@ -567,12 +587,36 @@ export function TeamMembersPanel({
         </div>
 
         <div className="rounded-xl border border-slate-200 bg-white p-4">
-          <h3 className="text-sm font-semibold text-slate-900">Member Knowledge Card</h3>
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <h3 className="text-sm font-semibold text-slate-900">Member Knowledge Card</h3>
+            {memberCardQuery.data && onInitiateHandover && (
+              <button
+                type="button"
+                onClick={() => onInitiateHandover(memberCardQuery.data.user_id)}
+                className="rounded-lg bg-slate-900 px-3 py-1 text-xs font-medium text-white hover:bg-slate-800"
+              >
+                Initiate Handover
+              </button>
+            )}
+          </div>
+          {memberCardQuery.isLoading && (
+            <p className="mt-2 text-xs text-slate-500">Loading member continuity evidence...</p>
+          )}
+          {memberCardQuery.error && (
+            <div role="alert" className="mt-2 rounded border border-rose-200 bg-rose-50 p-2 text-xs text-rose-800">
+              {memberCardQuery.error instanceof Error
+                ? memberCardQuery.error.message
+                : "Unable to load member knowledge card."}
+            </div>
+          )}
           {memberCardQuery.data ? (
-            <div className="mt-3 space-y-2.5 text-xs text-slate-700">
-              <div className="grid grid-cols-3 gap-2">
+            <div className="mt-3 space-y-3 text-xs text-slate-700">
+              <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
                 <div className="rounded bg-slate-50 p-2">
                   Open tasks: <strong>{(memberCardQuery.data.open_work ?? []).length}</strong>
+                </div>
+                <div className="rounded bg-slate-50 p-2">
+                  Completed: <strong>{(memberCardQuery.data.completed_work ?? []).length}</strong>
                 </div>
                 <div className="rounded bg-slate-50 p-2">
                   Components: <strong>{(memberCardQuery.data.owned_components ?? []).length}</strong>
@@ -582,23 +626,121 @@ export function TeamMembersPanel({
                   <strong>{(memberCardQuery.data.supporting_source_ids ?? []).length}</strong>
                 </div>
               </div>
+
               <div>
-                <div className="font-semibold text-slate-800">Responsibilities</div>
+                <div className="font-semibold text-slate-800">Responsibilities &amp; Work Areas</div>
                 <ul className="mt-1 list-disc space-y-0.5 pl-4 text-slate-600">
                   {(memberCardQuery.data.responsibilities ?? []).map((r) => (
                     <li key={r}>{r}</li>
                   ))}
                 </ul>
               </div>
+
+              {(memberCardQuery.data.decisions ?? []).length > 0 && (
+                <div>
+                  <div className="font-semibold text-slate-800">Contributed Decisions</div>
+                  <div className="mt-1 space-y-1">
+                    {memberCardQuery.data.decisions!.map((d) => (
+                      <div key={d.id} className="flex items-center justify-between rounded bg-slate-50 px-2 py-1">
+                        <span>{d.title}</span>
+                        <StatusBadge value={d.status} />
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              {(memberCardQuery.data.github_contributions?.commits?.length ?? 0) > 0 && (
+                <div className="rounded border border-slate-200 bg-slate-50 p-2.5">
+                  <div className="font-semibold text-slate-800">
+                    GitHub Activity ({memberCardQuery.data.github_contributions!.commits.length} commit(s))
+                  </div>
+                  <p className="text-[11px] text-slate-500">
+                    Commit authorship shows repository activity, not confirmed ongoing ownership.
+                  </p>
+                </div>
+              )}
+
+              {memberCardQuery.data.substantive_claims && memberCardQuery.data.substantive_claims.length > 0 && (
+                <div>
+                  <div className="font-semibold text-slate-800">Evidence-Linked Claims &amp; Provenance</div>
+                  <div className="mt-1 space-y-1">
+                    {memberCardQuery.data.substantive_claims.slice(0, 6).map((cl, idx) => (
+                      <div key={`${cl.statement}-${idx}`} className="rounded border border-slate-100 bg-slate-50 p-2">
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <StatusBadge value={cl.claim_classification} />
+                          <span className="text-[11px] text-slate-500">sources: {cl.source_ids.length}</span>
+                        </div>
+                        <div className="mt-1 text-slate-700">{cl.statement}</div>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              {memberCardQuery.data.knowledge_coverage && (
+                <div className="rounded-lg border border-slate-200 bg-slate-50 p-3 space-y-1.5">
+                  <div className="font-semibold text-slate-900">Knowledge Coverage Overview</div>
+                  <div className="text-[11px] text-slate-600">
+                    Strong evidence: {(memberCardQuery.data.knowledge_coverage.strong_evidence_areas ?? []).length} |
+                    Limited areas: {(memberCardQuery.data.knowledge_coverage.limited_evidence_areas ?? []).length} |
+                    Blocked: {memberCardQuery.data.knowledge_coverage.blocked_work_count ?? 0} |
+                    Overdue: {memberCardQuery.data.knowledge_coverage.overdue_work_count ?? 0}
+                  </div>
+                  {(memberCardQuery.data.knowledge_coverage.knowledge_requiring_transfer ?? []).length > 0 && (
+                    <ul className="list-disc pl-4 text-[11px] text-amber-900">
+                      {memberCardQuery.data.knowledge_coverage.knowledge_requiring_transfer!.slice(0, 4).map((item) => (
+                        <li key={item}>{item}</li>
+                      ))}
+                    </ul>
+                  )}
+                  <p className="text-[10px] text-slate-500">
+                    {memberCardQuery.data.knowledge_coverage.methodology}
+                  </p>
+                </div>
+              )}
+
+              {memberCardQuery.data.dispute_notes && (
+                <div className="rounded border border-amber-200 bg-amber-50 p-2 text-[11px] text-amber-900">
+                  <strong>Member Clarification / Dispute:</strong> {memberCardQuery.data.dispute_notes}
+                </div>
+              )}
+
+              <form
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  if (disputeNote.trim() && !disputeCardMut.isPending) disputeCardMut.mutate();
+                }}
+                className="flex gap-2 border-t border-slate-100 pt-2"
+              >
+                <input
+                  placeholder="Flag inaccurate claim or add card clarification..."
+                  value={disputeNote}
+                  onChange={(e) => setDisputeNote(e.target.value)}
+                  className="flex-1 rounded border border-slate-300 px-2.5 py-1 text-xs"
+                />
+                <button
+                  type="submit"
+                  disabled={!disputeNote.trim() || disputeCardMut.isPending}
+                  className="rounded border border-slate-300 bg-white px-2.5 py-1 text-xs font-medium text-slate-700 disabled:opacity-50"
+                >
+                  Save Note
+                </button>
+              </form>
+
               <p className="text-slate-600">
                 Evidence sources linked: {(memberCardQuery.data.supporting_source_ids ?? []).length}
               </p>
-              <p className="text-[11px] text-slate-400">{memberCardQuery.data.note}</p>
+              <p className="text-[11px] text-slate-400">
+                {memberCardQuery.data.note} {memberCardQuery.data.privacy_guarantee ?? ""}
+              </p>
             </div>
           ) : (
-            <p className="mt-2 text-xs text-slate-500">
-              Click "Knowledge Card" next to any project member to inspect their continuity footprint.
-            </p>
+            !memberCardQuery.isLoading && (
+              <p className="mt-2 text-xs text-slate-500">
+                Click "Knowledge Card" next to any project member to inspect their continuity footprint.
+              </p>
+            )
           )}
         </div>
       </div>

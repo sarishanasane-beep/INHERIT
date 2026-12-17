@@ -76,6 +76,7 @@ export function WorkspacePage() {
   const [projName, setProjName] = useState("");
   const [projSlug, setProjSlug] = useState("");
   const [projDesc, setProjDesc] = useState("");
+  const [prefillHandoverUserId, setPrefillHandoverUserId] = useState<string>("");
   const [actionError, setActionError] = useState<string | null>(null);
   const [actionNotice, setActionNotice] = useState<string | null>(null);
 
@@ -434,6 +435,10 @@ export function WorkspacePage() {
                 baseProjectPath={baseProjectPath}
                 onError={setActionError}
                 onNotice={setActionNotice}
+                onInitiateHandover={(uid) => {
+                  setPrefillHandoverUserId(uid);
+                  setActiveTab("handovers");
+                }}
               />
             )}
             {activeTab === "tasks" && (
@@ -506,6 +511,7 @@ export function WorkspacePage() {
                 token={token}
                 currentUserId={user?.id ?? ""}
                 baseProjectPath={baseProjectPath}
+                initialDepartingUserId={prefillHandoverUserId}
                 onError={setActionError}
                 onNotice={setActionNotice}
               />
@@ -515,6 +521,7 @@ export function WorkspacePage() {
                 token={token}
                 currentUserId={user?.id ?? ""}
                 baseProjectPath={baseProjectPath}
+                viewerRole={activeProject?.role ?? "member"}
                 onError={setActionError}
                 onNotice={setActionNotice}
               />

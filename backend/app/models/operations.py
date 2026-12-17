@@ -15,6 +15,7 @@ from sqlalchemy import (
     String,
     Text,
     UniqueConstraint,
+    text,
 )
 from sqlalchemy.orm import Mapped, mapped_column
 
@@ -30,6 +31,17 @@ class Notification(Base, UUIDPrimaryKeyMixin, TimestampMixin, OrganizationOwnedM
     """Permission-safe in-app notification record."""
 
     __tablename__ = "notifications"
+    __table_args__ = (
+        Index(
+            "uq_notifications_org_recipient_idem",
+            "organization_id",
+            "recipient_user_id",
+            "idempotency_key",
+            unique=True,
+            sqlite_where=text("idempotency_key IS NOT NULL"),
+            postgresql_where=text("idempotency_key IS NOT NULL"),
+        ),
+    )
 
     project_id: Mapped[str | None] = mapped_column(String(36), nullable=True, index=True)
     recipient_user_id: Mapped[str] = mapped_column(
@@ -39,6 +51,7 @@ class Notification(Base, UUIDPrimaryKeyMixin, TimestampMixin, OrganizationOwnedM
     resource_type: Mapped[str] = mapped_column(String(64), nullable=False)
     resource_id: Mapped[str] = mapped_column(String(36), nullable=False)
     message: Mapped[str] = mapped_column(String(500), nullable=False)
+    idempotency_key: Mapped[str | None] = mapped_column(String(128), nullable=True)
     is_read: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
     read_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 

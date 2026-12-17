@@ -351,6 +351,47 @@ def process_single_job(
                         else:
                             terminal_parse_failure = True
                             terminal_parse_message = sync_run.error_message or "GitHub repository synchronization failed."
+                elif job.job_type == "generate_handover_pack":
+                    if not job.project_id:
+                        raise ValueError("Job missing required project_id.")
+                    project = db.scalar(
+                        select(Project).where(
+                            Project.organization_id == job.organization_id,
+                            Project.id == job.project_id,
+                        )
+                    )
+                    if project is None or project.status != "active":
+                        raise ValueError("Target project is missing or inactive.")
+                    actor_user_id = str(payload.get("actor_user_id", "")).strip()
+                    handover_id = str(payload.get("handover_id", "")).strip()
+                    if not actor_user_id or not handover_id:
+                        raise ValueError("Handover generation job missing actor_user_id or handover_id.")
+                    member = db.scalar(
+                        select(ProjectMember).where(
+                            ProjectMember.organization_id == job.organization_id,
+                            ProjectMember.project_id == job.project_id,
+                            ProjectMember.user_id == actor_user_id,
+                        )
+                    )
+                    if member is None or member.role not in PROJECT_WRITE_ROLES:
+                        raise PermissionError("Actor no longer holds project write access.")
+                    from backend.app.services.handover_service import regenerate_handover_pack
+
+                    regenerate_handover_pack(
+                        db=db,
+                        organization_id=job.organization_id,
+                        project_id=job.project_id,
+                        handover_id=handover_id,
+                        actor_user_id=actor_user_id,
+                    )
+                elif job.job_type == "check_expiring_handover_grants":
+                    from backend.app.services.handover_service import check_and_notify_expiring_grants
+
+                    check_and_notify_expiring_grants(
+                        db=db,
+                        organization_id=job.organization_id,
+                        project_id=job.project_id,
+                    )
                 else:
                     raise ValueError(f"Unsupported job_type '{job.job_type}'.")
 

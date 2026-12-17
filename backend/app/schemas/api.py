@@ -484,6 +484,13 @@ class HandoverCreate(BaseModel):
     model_config = ConfigDict(extra="forbid")
     departing_user_id: str = Field(..., min_length=1, max_length=36)
     title: str = Field(..., min_length=1, max_length=300)
+    handover_reason: Literal["leaving_project", "role_change", "ownership_transfer"] = "leaving_project"
+    expected_transition_date: datetime | None = None
+    incoming_user_id: str | None = Field(default=None, max_length=36)
+    reviewer_user_id: str | None = Field(default=None, max_length=36)
+    relevant_responsibilities: list[str] = Field(default_factory=list, max_length=50)
+    initiator_notes: str = Field(default="", max_length=5000)
+    defer_generation: bool = False
 
 
 class HandoverDispositionInput(BaseModel):
@@ -491,6 +498,8 @@ class HandoverDispositionInput(BaseModel):
     task_id: str = Field(..., min_length=1, max_length=36)
     disposition: TaskDisposition
     rationale: str = Field(default="", max_length=2000)
+    proposed_owner_user_id: str | None = Field(default=None, max_length=36)
+    required_next_action: str = Field(default="", max_length=2000)
 
 
 class HandoverVersionCreate(BaseModel):
@@ -498,6 +507,31 @@ class HandoverVersionCreate(BaseModel):
     change_summary: str = Field(..., min_length=1, max_length=2000)
     notes: str = Field(default="", max_length=10_000)
     dispositions: list[HandoverDispositionInput] = Field(default_factory=list)
+    flagged_claims: list[str] = Field(default_factory=list, max_length=50)
+    clarifications: list[str] = Field(default_factory=list, max_length=50)
+
+
+class HandoverReviewActionRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    review_notes: str = Field(default="", max_length=4000)
+
+    @field_validator("review_notes")
+    @classmethod
+    def _clean_review_notes(cls, value: str) -> str:
+        return value.strip()
+
+
+class HandoverTaskTransferItem(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    task_id: str = Field(..., min_length=1, max_length=36)
+    new_owner_user_id: str = Field(..., min_length=1, max_length=36)
+
+
+class HandoverTransferOwnershipRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    handover_version_id: str = Field(..., min_length=1, max_length=36)
+    transfers: list[HandoverTaskTransferItem] = Field(..., min_length=1, max_length=200)
+    confirm_reassignment: bool = True
 
 
 class HandoverApprovalCreate(BaseModel):
@@ -521,12 +555,33 @@ class HandoverGrantCreate(BaseModel):
     handover_version_id: str = Field(..., min_length=1, max_length=36)
     grantee_user_id: str = Field(..., min_length=1, max_length=36)
     expires_in_days: int = Field(default=14, ge=1, le=90)
+    scope: dict[str, bool] | None = None
 
 
 class HandoverAcknowledgeCreate(BaseModel):
     model_config = ConfigDict(extra="forbid")
     handover_version_id: str = Field(..., min_length=1, max_length=36)
     notes: str = Field(default="", max_length=2000)
+
+
+class MemberCardDisputeRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    dispute_notes: str = Field(..., min_length=1, max_length=4000)
+
+
+class OnboardingPlanUpdateRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    day_1_focus: list[str] = Field(default_factory=list, max_length=30)
+    week_1_focus: list[str] = Field(default_factory=list, max_length=30)
+    checkpoints: list[str] = Field(default_factory=list, max_length=30)
+    notes: str = Field(default="", max_length=2000)
+
+
+class HandoverAskRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    question: str = Field(..., min_length=1, max_length=4000)
+    conversation_id: str | None = None
+    idempotency_key: str | None = Field(default=None, max_length=128)
 
 
 class PublicGitHubConnectRequest(BaseModel):

@@ -44,3 +44,13 @@
   - `GET /contributions`, `GET /contributions/commits/{commit_id}`, `GET /contributions/pull-requests/{pr_id}`
   - `POST /links` (suggest link), `POST /links/{link_id}/review` (`confirm` / `reject` / `supersede` human review), `POST /contributions/{contribution_type}/{contribution_id}/interpret` (strictly unverified `ai_generated_interpretation`), `GET /risk-signals`
 - `GET /api/v1/organizations/{organization_id}/projects/{project_id}/code-map` accepts `q`, `component_type`, `verification_status`, and `repository_id` filters and returns enriched structural nodes, provenance edges, knowledge-risk signals, and explicit static-analysis limitations.
+
+## 5. Prompt 16 — Member Knowledge Cards, Handover Lifecycle & Onboarding Endpoints
+
+- **Member Cards:** `GET /api/v1/organizations/{organization_id}/projects/{project_id}/member-cards/{target_user_id}` and `POST .../dispute` return evidence-linked responsibilities, completed/open/blocked/overdue work, dependencies, decisions, open questions, clean documents, shared conversations (`private_ai` excluded), GitHub activity (`commit author != current owner`), deterministic Knowledge Coverage, and dispute notes.
+- **Handover Initiation & Review Lifecycle:**
+  - `POST /handovers` accepts `handover_reason`, `expected_transition_date`, optional `incoming_user_id`, optional `reviewer_user_id`, `relevant_responsibilities`, `initiator_notes`, and `defer_generation`.
+  - `POST /handovers/{handover_id}/regenerate`, `POST /handovers/{handover_id}/versions` (supports `proposed_owner_user_id`, `required_next_action`, `flagged_claims`, `clarifications`), `POST .../submit-review`, `POST .../request-changes`, `POST .../approve`, `POST .../transfer-ownership` (explicit `confirm_reassignment=true` + `TaskHistory`), `POST .../publish-grant` (scoped expiring access), `POST .../grants/{grant_id}/revoke`.
+- **Onboarding & Scoped Q&A ("Ask the Previous Owner"):**
+  - `GET /handovers/{handover_id}/onboarding` & `PATCH .../onboarding` (admin adjustments without mutating immutable versions) enforce active, unrevoked, unexpired `HandoverAccessGrant` checks for `incoming_member`.
+  - `POST /handovers/{handover_id}/ask`, `GET /handovers/{handover_id}/conversations/{conversation_id}/citations/{record_id}`, and `POST /handovers/{handover_id}/questions` (open-question escalation on abstention) enforce grant scope, exclude `private_ai` chats, and disclose AI attribution explicitly.

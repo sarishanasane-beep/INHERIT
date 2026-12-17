@@ -12,8 +12,8 @@
 5. **Knowledge Engine:** `extracted_claims`, `derived_claims`, `knowledge_facts` (with `chunk_id`, `location_label`, `contradicts_fact_ids_json`, `superseded_by_id`), `correction_requests`, `technical_decisions`, `open_questions`
 6. **Code Map & Member Cards:** `code_components` (extended with `project_repository_id`, `evidence_source_id`, `verification_status`, `last_synced_at`, `metadata_json`), `code_relationships` (extended with `project_repository_id`, `confidence`, `verification_status`, `evidence_detail`), `member_knowledge_cards`
 7. **GitHub Contribution Intelligence (Migration `20261211_0008`):** `project_repositories`, `repository_sync_runs`, `repository_commits`, `repository_pull_requests`, `repository_changed_files`, `contribution_links` (all enforcing composite `(organization_id, project_id)` foreign keys, idempotency unique constraints, and PostgreSQL `ENABLE` + `FORCE ROW LEVEL SECURITY` policies)
-8. **Handover Engine:** `handovers`, `handover_versions`, `handover_items`, `handover_approvals`, `handover_access_grants`, `handover_acknowledgements`
-9. **Operations & AI Accounting:** `notifications`, `background_jobs`, `integration_connections`, `ai_usage_records`
+8. **Handover Engine (Extended in Migration `20261214_0009`):** `handovers` (reason, transition date, optional incoming/reviewer IDs, relevant responsibilities, onboarding adjustments), `handover_versions` (14-section snapshot JSON, onboarding plan JSON, review notes/reviewer/submission timestamps), `handover_items` (dispositions, `proposed_owner_user_id`, `ownership_confirmed`, `ownership_transferred_at`, `required_next_action`, supporting sources), `handover_approvals`, `handover_access_grants` (`scope_json`, `expiry_notified_at`), `handover_acknowledgements`
+9. **Operations & AI Accounting:** `notifications` (with partial unique `uq_notifications_org_recipient_idem` on `(organization_id, recipient_user_id, idempotency_key)` WHERE `idempotency_key IS NOT NULL`), `background_jobs`, `integration_connections`, `ai_usage_records`
 
 ## 2. Structural Integrity Rules
 

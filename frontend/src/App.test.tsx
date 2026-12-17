@@ -815,4 +815,252 @@ describe("INHERIT Frontend", () => {
     fireEvent.click(await screen.findByText("backend/app/security/auth_oidc.py"));
     expect(await screen.findByText(/No linked docs\/decisions yet/i)).toBeInTheDocument();
   });
+
+  it("supports Member Knowledge Cards, Handover lifecycle/review/transfer, Day 1 & Week 1 Onboarding, and Ask Previous Owner Q&A", async () => {
+    sessionStorage.setItem("inherit_dev_token", "tok-lead");
+    sessionStorage.setItem(
+      "inherit_dev_user",
+      JSON.stringify({ id: "u-lead", email: "lead@example.com", display_name: "Lead" })
+    );
+
+    let cardDisputed = false;
+    let handoverCreated = false;
+    let versions = [
+      {
+        id: "hv-1",
+        version_number: 1,
+        status: "draft",
+        is_immutable: false,
+        change_summary: "Initial generated handover draft.",
+        review_notes: "",
+        approved_without_departing_member: false,
+        content: {
+          project_context: "Telemetry Edge Continuity",
+          responsibilities: ["GatewayAdapter"],
+          sections: {
+            "1_project_context": { project_name: "Telemetry", description: "Edge gateway" },
+            "2_departing_member_responsibilities": [{ area: "GatewayAdapter", claim_classification: "verified_source_fact" }],
+            "3_work_completed": [],
+            "4_work_in_progress": [{ task_id: "t-1", title: "Rotate webhook secret", status: "in_progress" }],
+            "5_blocked_work": [],
+            "6_next_actions": [{ action: "Rotate secret in staging first" }],
+            "7_decisions_and_rationale": [{ id: "d-1", title: "Use Ed25519 tokens", status: "accepted" }],
+            "8_open_questions": [{ id: "q-1", question: "Where is fallback KMS alias?", status: "open" }],
+            "9_technical_architecture_and_code_areas": { repositories: [{ id: "r-1", full_name: "org/edge", default_branch: "main" }], code_components: [{ id: "cc-1", name: "GatewayAdapter" }] },
+            "10_relevant_documents_and_resources": [{ document_id: "doc-1", title: "Rotation Runbook" }],
+            "11_dependencies_and_risks": [],
+            "12_knowledge_gaps": [{ gap_type: "decision_lacking_rationale", explanation: "Clarify retry backoff." }],
+            "13_recommended_incoming_priorities": [],
+            "14_items_requiring_human_clarification": [],
+          },
+        },
+        items: [{ id: "hi-1", task_id: "t-1", task_status_snapshot: "in_progress", disposition: "needs_rework", rationale: "Rotate first" }],
+        approvals: [] as Array<Record<string, unknown>>,
+      },
+    ];
+    let transferCalled = false;
+    let qaAttempt = 0;
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((url: string, init?: RequestInit) => {
+        if (url.endsWith("/organizations")) {
+          return mockJsonResponse([{ id: "org-1", name: "PulseBridge", slug: "pulsebridge", owner_user_id: "u-lead", ai_daily_token_limit: 100000, role: "org_owner" }]);
+        }
+        if (url.endsWith("/organizations/org-1/projects")) {
+          return mockJsonResponse([{ id: "proj-1", organization_id: "org-1", name: "Telemetry", slug: "telemetry", description: "Edge gateway", goals: "", tech_stack: "FastAPI", status: "active", repository_url: null, role: "project_owner" }]);
+        }
+        if (url.endsWith("/members")) {
+          return mockJsonResponse([
+            { id: "pm-1", user_id: "u-lead", email: "lead@example.com", display_name: "Lead", role: "project_owner" },
+            { id: "pm-2", user_id: "u-dep", email: "dep@example.com", display_name: "Departing Dev", role: "member" },
+            { id: "pm-3", user_id: "u-inc", email: "inc@example.com", display_name: "Incoming Dev", role: "incoming_member" },
+          ]);
+        }
+        if (url.endsWith("/member-cards/u-dep/dispute") && init?.method === "POST") {
+          cardDisputed = true;
+          return mockJsonResponse({ id: "mc-1", user_id: "u-dep", dispute_notes: "SRE owns failover.", responsibilities: [], owned_components: [], open_work: [], supporting_source_ids: [], note: "Evidence-backed responsibility summary; not a performance evaluation." });
+        }
+        if (url.endsWith("/member-cards/u-dep")) {
+          return mockJsonResponse({
+            id: "mc-1",
+            user_id: "u-dep",
+            display_name: "Departing Dev",
+            responsibilities: ["Maintains GatewayAdapter (service)"],
+            owned_components: ["GatewayAdapter"],
+            open_work: [{ task_id: "t-1", title: "Rotate webhook secret", status: "in_progress", is_overdue: false }],
+            completed_work: [{ task_id: "t-2", title: "Baseline health checks", status: "completed" }],
+            decisions: [{ id: "d-1", title: "Use Ed25519 tokens", status: "accepted", rationale_present: true, supporting_source_ids: ["src-1"] }],
+            github_contributions: { commits: [{ id: "c-1", sha: "abc1234", title: "Add HMAC check", author_login: "dep" }], pull_requests: [], code_relationships: [] },
+            substantive_claims: [
+              { statement: "Explicitly recorded owner of GatewayAdapter.", claim_classification: "verified_source_fact", origin: "observed_in_record", source_ids: ["cc-1"] },
+              { statement: "Authored commit abc1234; commit authorship is not ownership.", claim_classification: "inferred_responsibility", origin: "deterministic_rule", source_ids: ["c-1"] },
+            ],
+            knowledge_coverage: {
+              strong_evidence_areas: ["GatewayAdapter"],
+              limited_evidence_areas: [],
+              responsibilities_without_backup: ["GatewayAdapter"],
+              blocked_work_count: 0,
+              overdue_work_count: 0,
+              knowledge_requiring_transfer: ["Transfer webhook secret runbook."],
+              methodology: "Deterministic artifact coverage summary. Does NOT measure competence.",
+            },
+            supporting_source_ids: ["cc-1", "src-1"],
+            dispute_notes: cardDisputed ? "SRE owns failover." : null,
+            privacy_guarantee: "Private AI excluded.",
+            note: "Evidence-backed responsibility summary; not a performance evaluation.",
+          });
+        }
+        if (url.endsWith("/tasks")) {
+          return mockJsonResponse([{ id: "t-1", title: "Rotate webhook secret", description: "", status: "in_progress", priority: "high", assignee_user_id: "u-dep", due_date: null, updated_at: "2026-12-10T00:00:00Z" }]);
+        }
+        if (url.endsWith("/handovers") && init?.method === "POST") {
+          handoverCreated = true;
+          return mockJsonResponse({ id: "ho-1", title: "Gateway Transition", departing_user_id: "u-dep", handover_reason: "role_change", status: "draft", current_version_number: 1, initial_version_id: "hv-1" }, 201);
+        }
+        if (url.endsWith("/handovers")) {
+          return mockJsonResponse(handoverCreated ? [{ id: "ho-1", title: "Gateway Transition", departing_user_id: "u-dep", handover_reason: "role_change", status: versions[0].status, current_version_number: versions.length, created_at: "2026-12-10T00:00:00Z" }] : []);
+        }
+        if (url.endsWith("/handovers/ho-1/versions") && !init?.method) {
+          return mockJsonResponse(versions);
+        }
+        if (url.endsWith("/handovers/ho-1/submit-review") && init?.method === "POST") {
+          versions[0].status = "under_review";
+          return mockJsonResponse({ id: "hv-1", version_number: 1, status: "under_review" });
+        }
+        if (url.endsWith("/handovers/ho-1/approve") && init?.method === "POST") {
+          versions[0].status = "approved";
+          versions[0].is_immutable = true;
+          versions[0].approvals = [{ id: "ap-1", approval_type: "project_owner", approver_user_id: "u-lead", reason: "Verified" }];
+          return mockJsonResponse({ id: "ap-1", handover_version_id: "hv-1", approval_type: "project_owner", reason: "Verified" }, 201);
+        }
+        if (url.endsWith("/handovers/ho-1/transfer-ownership") && init?.method === "POST") {
+          transferCalled = true;
+          return mockJsonResponse({ transferred: [{ task_id: "t-1", new_owner_user_id: "u-inc", ownership_confirmed: true }], count: 1 });
+        }
+        if (url.endsWith("/handovers/ho-1/onboarding")) {
+          return mockJsonResponse({
+            handover_id: "ho-1",
+            title: "Gateway Transition",
+            version_id: "hv-1",
+            version_number: 1,
+            content: versions[0].content,
+            task_dispositions: [{ task_id: "t-1", task_status_snapshot: "in_progress", disposition: "needs_rework", rationale: "Rotate first", ownership_confirmed: transferCalled }],
+            starter_plan: [{ day: "Day 1", focus: "Review context" }],
+            day_1_plan: {
+              personalized_for_role: "project_owner",
+              important_documentation: [{ document_id: "doc-1", title: "Rotation Runbook", why_it_matters: "Key rotation steps", source_ids: ["doc-1"] }],
+              relevant_repositories: [{ id: "r-1", full_name: "org/edge", default_branch: "main" }],
+              critical_code_areas: [{ id: "cc-1", name: "GatewayAdapter" }],
+              immediate_blockers: [],
+              coordination_contacts: [{ user_id: "u-lead", display_name: "Lead", role: "project_owner" }],
+              important_unanswered_questions: [{ id: "q-1", question: "Where is fallback KMS alias?", status: "open" }],
+              adjusted_focus: [],
+            },
+            week_1_plan: {
+              tasks_to_continue: [{ task_id: "t-1", title: "Rotate webhook secret", disposition: "needs_rework", why_it_matters: "Needs rework before release", required_next_action: "Rotate in staging" }],
+              suggested_checkpoints: ["Confirm rotation script runbook."],
+              deadline_policy: "No synthetic deadlines or automatic commitments are manufactured.",
+            },
+            access_grant: { grant_id: "g-1", expires_at: "2026-12-28T00:00:00Z", scope: { assistant_qna: true }, is_temporary: true },
+            approved_without_departing_member: false,
+            acknowledged: false,
+          });
+        }
+        if (url.endsWith("/handovers/ho-1/ask") && init?.method === "POST") {
+          qaAttempt += 1;
+          if (qaAttempt === 1) {
+            return mockJsonResponse({ error: { code: "ai_unavailable", message: "Assistant temporarily busy." } }, 503);
+          }
+          return mockJsonResponse({
+            handover_id: "ho-1",
+            conversation_id: "hc-1",
+            visibility: "private_ai",
+            message_id: "hm-1",
+            answer: "Insufficient evidence: Fallback KMS alias is not recorded in authorized handover documents.",
+            uncertainty_classification: "insufficient_evidence",
+            uncertainty_label: "Insufficient evidence",
+            abstained: true,
+            claims: [],
+            follow_up_questions: [],
+            citations: [{ record_type: "source", record_id: "src-1", title: "Rotation Runbook" }],
+            evidence_count: 1,
+            speaker_disclosure: "AI assistant grounded strictly in authorized handover and project records; this is not a live response from the departing member.",
+            escalation_question_suggestion: "Where is fallback KMS alias?",
+          }, 201);
+        }
+        if (url.endsWith("/handovers/ho-1/conversations/hc-1/citations/src-1")) {
+          return mockJsonResponse({ record_type: "source", record_id: "src-1", source_title: "Rotation Runbook", source_content: "Rotate Ed25519 keys every 24h." });
+        }
+        if (url.endsWith("/handovers/ho-1/questions") && init?.method === "POST") {
+          return mockJsonResponse({ id: "oq-new", question: "Where is fallback KMS alias?", status: "open", priority: "high" }, 201);
+        }
+        return mockJsonResponse([]);
+      })
+    );
+
+    render(<App />);
+    expect(await screen.findByText("Telemetry")).toBeInTheDocument();
+
+    // 1. Inspect Member Knowledge Card -> Coverage, Claims, Dispute, Initiate Handover
+    fireEvent.click(screen.getByRole("button", { name: /team & cards/i }));
+    const cardButtons = await screen.findAllByRole("button", { name: /knowledge card/i });
+    fireEvent.click(cardButtons[1]);
+    expect(await screen.findByText(/Knowledge Coverage Overview/i)).toBeInTheDocument();
+    expect(await screen.findByText(/Does NOT measure competence/i)).toBeInTheDocument();
+
+    fireEvent.change(screen.getByPlaceholderText(/flag inaccurate claim or add card clarification/i), {
+      target: { value: "SRE owns failover." },
+    });
+    fireEvent.click(screen.getByRole("button", { name: /save note/i }));
+    expect(await screen.findByText(/SRE owns failover\./i)).toBeInTheDocument();
+
+    // Jump directly to Handovers via "Initiate Handover"
+    fireEvent.click(screen.getByRole("button", { name: /initiate handover/i }));
+
+    // 2. Initiate Handover -> Inspect 14 sections -> Submit Review -> Approve -> Confirm Ownership Transfer
+    fireEvent.change(await screen.findByPlaceholderText(/new handover title/i), {
+      target: { value: "Gateway Transition" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: /create handover draft/i }));
+    expect(await screen.findByText("Gateway Transition")).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: /review versions/i }));
+    expect(await screen.findByText(/Telemetry Edge Continuity/i)).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: /submit for review/i }));
+    expect(await screen.findByRole("status")).toHaveTextContent(/submitted for review/i);
+
+    fireEvent.click(screen.getByRole("button", { name: /approve version/i }));
+    expect(await screen.findByRole("status")).toHaveTextContent(/approval recorded/i);
+
+    // Explicitly transfer task ownership
+    fireEvent.change(await screen.findByLabelText(/transfer task for v1/i), { target: { value: "t-1" } });
+    fireEvent.change(screen.getByLabelText(/confirm new task owner for v1/i), { target: { value: "u-inc" } });
+    fireEvent.click(screen.getByRole("button", { name: /confirm & transfer task ownership/i }));
+    await waitFor(() => {
+      expect(transferCalled).toBe(true);
+    });
+
+    // 3. Switch to Onboarding -> Verify Day 1, Week 1, Q&A retry preserving draft, citation & escalation
+    fireEvent.click(screen.getByRole("button", { name: /onboarding/i }));
+    expect(await screen.findByText(/Day 1 Onboarding Plan/i)).toBeInTheDocument();
+    expect(await screen.findByText(/Week 1 Prioritized Plan/i)).toBeInTheDocument();
+    expect(await screen.findByText(/Rotation Runbook/i)).toBeInTheDocument();
+
+    const qaInput = screen.getByLabelText(/ask a handover question/i) as HTMLInputElement;
+    fireEvent.change(qaInput, { target: { value: "Where is fallback KMS alias?" } });
+    fireEvent.click(screen.getByRole("button", { name: /ask handover q&a/i }));
+    expect(await screen.findByRole("alert")).toHaveTextContent(/temporarily busy/i);
+    expect(qaInput.value).toBe("Where is fallback KMS alias?");
+
+    fireEvent.click(screen.getByRole("button", { name: /ask handover q&a/i }));
+    expect(await screen.findByText(/not a live response from the departing member/i)).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: /\[source\] Rotation Runbook/i }));
+    expect(await screen.findByText(/Rotate Ed25519 keys every 24h\./i)).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: /log as open question/i }));
+    expect(await screen.findByRole("status")).toHaveTextContent(/logged to open questions/i);
+  });
 });

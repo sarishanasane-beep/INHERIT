@@ -1,4 +1,4 @@
-import { useState, type FormEvent } from "react";
+import { useEffect, useState, type FormEvent } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { StatusBadge } from "../../components/StatusBadge";
 import { apiRequest, refreshQuery } from "../../lib/api";
@@ -6,15 +6,16 @@ import type {
   HandoverGrantItem,
   HandoverSummary,
   HandoverVersionItem,
-  OnboardingData,
   ProjectMemberItem,
   TaskItem,
 } from "../../types/api";
+export { OnboardingPanel } from "./OnboardingPanel";
 
 interface Props {
   token: string | null;
   currentUserId: string;
   baseProjectPath: string;
+  initialDepartingUserId?: string;
   onError: (msg: string | null) => void;
   onNotice: (msg: string | null) => void;
 }
@@ -23,18 +24,45 @@ export function HandoversPanel({
   token,
   currentUserId,
   baseProjectPath,
+  initialDepartingUserId,
   onError,
   onNotice,
 }: Props) {
   const qc = useQueryClient();
+
+  // Initiation state
   const [title, setTitle] = useState("");
-  const [departingUserId, setDepartingUserId] = useState("");
+  const [departingUserId, setDepartingUserId] = useState(initialDepartingUserId || "");
+  const [handoverReason, setHandoverReason] = useState<"leaving_project" | "role_change" | "ownership_transfer">("leaving_project");
+  const [transitionDate, setTransitionDate] = useState("");
+  const [incomingUserId, setIncomingUserId] = useState("");
+  const [reviewerUserId, setReviewerUserId] = useState("");
+  const [relevantRespsInput, setRelevantRespsInput] = useState("");
+  const [initiatorNotes, setInitiatorNotes] = useState("");
+
+  // Review / Version / Disposition / Transfer / Grant state
   const [selectedHandoverId, setSelectedHandoverId] = useState("");
+  const [activeSectionTab, setActiveSectionTab] = useState<
+    "context" | "work" | "decisions" | "code" | "gaps"
+  >("context");
+  const [reviewComment, setReviewComment] = useState("");
   const [approvalReason, setApprovalReason] = useState("");
   const [newVersionSummary, setNewVersionSummary] = useState("");
+  const [clarificationNote, setClarificationNote] = useState("");
+  const [flaggedClaim, setFlaggedClaim] = useState("");
   const [taskDispositions, setTaskDispositions] = useState<Record<string, string>>({});
+  const [taskProposedOwners, setTaskProposedOwners] = useState<Record<string, string>>({});
+  const [taskNextActions, setTaskNextActions] = useState<Record<string, string>>({});
   const [granteeUserId, setGranteeUserId] = useState("");
   const [grantDays, setGrantDays] = useState(14);
+  const [transferTaskId, setTransferTaskId] = useState("");
+  const [transferOwnerId, setTransferOwnerId] = useState("");
+
+  useEffect(() => {
+    if (initialDepartingUserId) {
+      setDepartingUserId(initialDepartingUserId);
+    }
+  }, [initialDepartingUserId]);
 
   const handoversQuery = useQuery({
     queryKey: ["handovers", baseProjectPath],
@@ -81,13 +109,39 @@ export function HandoversPanel({
         body: JSON.stringify({
           departing_user_id: departingUserId || currentUserId,
           title: title.trim(),
+          handover_reason: handoverReason,
+          expected_transition_date: transitionDate ? `${transitionDate}T00:00:00Z` : null,
+          incoming_user_id: incomingUserId || null,
+          reviewer_user_id: reviewerUserId || null,
+          relevant_responsibilities: relevantRespsInput
+            .split(",")
+            .map((s) => s.trim())
+            .filter(Boolean),
+          initiator_notes: initiatorNotes.trim(),
         }),
       }),
     onSuccess: async (created) => {
       onError(null);
       onNotice("Handover draft created.");
       setTitle("");
+      setRelevantRespsInput("");
+      setInitiatorNotes("");
       setSelectedHandoverId(created.id);
+      await refreshQuery(qc, ["handovers", baseProjectPath]);
+    },
+    onError: (err) => onError(err.message),
+  });
+
+  const regenerateMut = useMutation({
+    mutationFn: () =>
+      apiRequest(`${baseProjectPath}/handovers/${selectedHandoverId}/regenerate`, {
+        method: "POST",
+        token,
+      }),
+    onSuccess: async () => {
+      onError(null);
+      onNotice("Handover evidence pack refreshed.");
+      await refreshQuery(qc, ["handover-versions", baseProjectPath, selectedHandoverId]);
       await refreshQuery(qc, ["handovers", baseProjectPath]);
     },
     onError: (err) => onError(err.message),
@@ -96,19 +150,28 @@ export function HandoversPanel({
   const createVersionMut = useMutation({
     mutationFn: () => {
       const dispositions = (tasksQuery.data ?? [])
-        .filter((t) => Boolean(taskDispositions[t.id]))
+        .filter(
+          (t) =>
+            Boolean(taskDispositions[t.id]) ||
+            Boolean(taskProposedOwners[t.id]) ||
+            Boolean(taskNextActions[t.id]?.trim())
+        )
         .map((t) => ({
           task_id: t.id,
-          disposition: taskDispositions[t.id],
+          disposition: taskDispositions[t.id] || (t.status === "blocked" ? "blocked" : "continue_as_is"),
           rationale: "Updated during handover draft revision.",
+          proposed_owner_user_id: taskProposedOwners[t.id] || null,
+          required_next_action: taskNextActions[t.id]?.trim() || "",
         }));
       return apiRequest(`${baseProjectPath}/handovers/${selectedHandoverId}/versions`, {
         method: "POST",
         token,
         body: JSON.stringify({
-          change_summary: newVersionSummary.trim() || "Updated task dispositions",
-          notes: "Compiled from workspace handover editor.",
+          change_summary: newVersionSummary.trim() || "Updated task dispositions & handover clarifications",
+          notes: clarificationNote.trim() || "Compiled from workspace handover editor.",
           dispositions,
+          flagged_claims: flaggedClaim.trim() ? [flaggedClaim.trim()] : [],
+          clarifications: clarificationNote.trim() ? [clarificationNote.trim()] : [],
         }),
       });
     },
@@ -116,6 +179,42 @@ export function HandoversPanel({
       onError(null);
       onNotice("New handover version created.");
       setNewVersionSummary("");
+      setClarificationNote("");
+      setFlaggedClaim("");
+      await refreshQuery(qc, ["handover-versions", baseProjectPath, selectedHandoverId]);
+      await refreshQuery(qc, ["handovers", baseProjectPath]);
+    },
+    onError: (err) => onError(err.message),
+  });
+
+  const submitReviewMut = useMutation({
+    mutationFn: () =>
+      apiRequest(`${baseProjectPath}/handovers/${selectedHandoverId}/submit-review`, {
+        method: "POST",
+        token,
+        body: JSON.stringify({ review_notes: reviewComment.trim() }),
+      }),
+    onSuccess: async () => {
+      onError(null);
+      onNotice("Handover submitted for review.");
+      setReviewComment("");
+      await refreshQuery(qc, ["handover-versions", baseProjectPath, selectedHandoverId]);
+      await refreshQuery(qc, ["handovers", baseProjectPath]);
+    },
+    onError: (err) => onError(err.message),
+  });
+
+  const requestChangesMut = useMutation({
+    mutationFn: () =>
+      apiRequest(`${baseProjectPath}/handovers/${selectedHandoverId}/request-changes`, {
+        method: "POST",
+        token,
+        body: JSON.stringify({ review_notes: reviewComment.trim() }),
+      }),
+    onSuccess: async () => {
+      onError(null);
+      onNotice("Changes requested on handover draft.");
+      setReviewComment("");
       await refreshQuery(qc, ["handover-versions", baseProjectPath, selectedHandoverId]);
       await refreshQuery(qc, ["handovers", baseProjectPath]);
     },
@@ -147,6 +246,28 @@ export function HandoversPanel({
       setApprovalReason("");
       await refreshQuery(qc, ["handover-versions", baseProjectPath, selectedHandoverId]);
       await refreshQuery(qc, ["handovers", baseProjectPath]);
+    },
+    onError: (err) => onError(err.message),
+  });
+
+  const transferOwnershipMut = useMutation({
+    mutationFn: (versionId: string) =>
+      apiRequest(`${baseProjectPath}/handovers/${selectedHandoverId}/transfer-ownership`, {
+        method: "POST",
+        token,
+        body: JSON.stringify({
+          handover_version_id: versionId,
+          transfers: [{ task_id: transferTaskId, new_owner_user_id: transferOwnerId }],
+          confirm_reassignment: true,
+        }),
+      }),
+    onSuccess: async () => {
+      onError(null);
+      onNotice("Task ownership transfer confirmed and recorded in Task History.");
+      setTransferTaskId("");
+      setTransferOwnerId("");
+      await refreshQuery(qc, ["handover-versions", baseProjectPath, selectedHandoverId]);
+      await refreshQuery(qc, ["tasks", baseProjectPath]);
     },
     onError: (err) => onError(err.message),
   });
@@ -187,38 +308,104 @@ export function HandoversPanel({
   });
 
   const members = membersQuery.data ?? [];
+  const latestVersion = versionsQuery.data?.[0];
+  const latestSections = (latestVersion?.content?.sections ?? {}) as Record<string, unknown>;
 
   return (
     <section className="space-y-4">
       <form
         onSubmit={(e: FormEvent) => {
           e.preventDefault();
-          if (title.trim()) createHandoverMut.mutate();
+          if (title.trim() && !createHandoverMut.isPending) createHandoverMut.mutate();
         }}
-        className="flex flex-wrap gap-2 rounded-xl border border-slate-200 bg-white p-3"
+        className="space-y-3 rounded-xl border border-slate-200 bg-white p-4"
       >
-        <select
-          aria-label="Departing member"
-          value={departingUserId || currentUserId}
-          onChange={(e) => setDepartingUserId(e.target.value)}
-          className="rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs"
-        >
-          {members.length === 0 && <option value={currentUserId}>Current user</option>}
-          {members.map((m) => (
-            <option key={m.user_id} value={m.user_id}>
-              Departing: {m.display_name} ({m.role})
-            </option>
-          ))}
-        </select>
-        <input
-          placeholder="New handover title (e.g., Backend Lead Transition)"
-          value={title}
-          onChange={(e) => setTitle(e.target.value)}
-          className="min-w-60 flex-1 rounded-lg border border-slate-300 px-3 py-1.5 text-sm"
-        />
-        <button type="submit" className="rounded-lg bg-slate-900 px-4 py-1.5 text-sm font-medium text-white">
-          Create Handover Draft
-        </button>
+        <div className="flex flex-wrap gap-2">
+          <select
+            aria-label="Departing member"
+            value={departingUserId || currentUserId}
+            onChange={(e) => setDepartingUserId(e.target.value)}
+            className="rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs"
+          >
+            {members.length === 0 && <option value={currentUserId}>Current user</option>}
+            {members.map((m) => (
+              <option key={m.user_id} value={m.user_id}>
+                Departing: {m.display_name} ({m.role})
+              </option>
+            ))}
+          </select>
+          <select
+            aria-label="Handover reason"
+            value={handoverReason}
+            onChange={(e) => setHandoverReason(e.target.value as typeof handoverReason)}
+            className="rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs"
+          >
+            <option value="leaving_project">Reason: Leaving project</option>
+            <option value="role_change">Reason: Role change</option>
+            <option value="ownership_transfer">Reason: Ownership transfer</option>
+          </select>
+          <input
+            aria-label="Expected transition date"
+            type="date"
+            value={transitionDate}
+            onChange={(e) => setTransitionDate(e.target.value)}
+            className="rounded-lg border border-slate-300 px-2.5 py-1.5 text-xs"
+          />
+          <select
+            aria-label="Optional incoming member"
+            value={incomingUserId}
+            onChange={(e) => setIncomingUserId(e.target.value)}
+            className="rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs"
+          >
+            <option value="">Incoming member (optional)...</option>
+            {members.map((m) => (
+              <option key={m.user_id} value={m.user_id}>
+                Incoming: {m.display_name} ({m.role})
+              </option>
+            ))}
+          </select>
+          <select
+            aria-label="Optional reviewer"
+            value={reviewerUserId}
+            onChange={(e) => setReviewerUserId(e.target.value)}
+            className="rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs"
+          >
+            <option value="">Reviewer (optional)...</option>
+            {members.map((m) => (
+              <option key={m.user_id} value={m.user_id}>
+                Reviewer: {m.display_name}
+              </option>
+            ))}
+          </select>
+        </div>
+
+        <div className="flex flex-wrap gap-2">
+          <input
+            placeholder="New handover title (e.g., Backend Lead Transition)"
+            value={title}
+            onChange={(e) => setTitle(e.target.value)}
+            className="min-w-60 flex-1 rounded-lg border border-slate-300 px-3 py-1.5 text-sm"
+          />
+          <input
+            placeholder="Relevant responsibilities (comma-separated, optional)"
+            value={relevantRespsInput}
+            onChange={(e) => setRelevantRespsInput(e.target.value)}
+            className="min-w-52 flex-1 rounded-lg border border-slate-300 px-3 py-1.5 text-xs"
+          />
+          <input
+            placeholder="Initiator notes (optional)"
+            value={initiatorNotes}
+            onChange={(e) => setInitiatorNotes(e.target.value)}
+            className="min-w-44 flex-1 rounded-lg border border-slate-300 px-3 py-1.5 text-xs"
+          />
+          <button
+            type="submit"
+            disabled={!title.trim() || createHandoverMut.isPending}
+            className="rounded-lg bg-slate-900 px-4 py-1.5 text-sm font-medium text-white disabled:opacity-50"
+          >
+            Create Handover Draft
+          </button>
+        </div>
       </form>
 
       <div className="space-y-3">
@@ -227,7 +414,10 @@ export function HandoversPanel({
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div>
                 <div className="text-sm font-semibold text-slate-900">{h.title}</div>
-                <div className="text-xs text-slate-500">Version v{h.current_version_number}</div>
+                <div className="text-xs text-slate-500">
+                  Version v{h.current_version_number} | Reason: {(h.handover_reason ?? "leaving_project").replaceAll("_", " ")}
+                  {h.expected_transition_date ? ` | Target: ${h.expected_transition_date.slice(0, 10)}` : ""}
+                </div>
               </div>
               <div className="flex items-center gap-2">
                 <StatusBadge value={h.status} />
@@ -243,7 +433,114 @@ export function HandoversPanel({
 
             {selectedHandoverId === h.id && versionsQuery.data && (
               <div className="mt-4 space-y-4 border-t border-slate-100 pt-4">
-                {/* Create revised version with explicit task dispositions */}
+                {/* 14-Section Intelligence Explorer for Latest Version */}
+                {latestVersion && (
+                  <div className="space-y-3 rounded-lg border border-slate-200 bg-slate-50 p-3 text-xs">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex flex-wrap gap-1.5">
+                        {(
+                          [
+                            ["context", "1-2 Context & Responsibilities"],
+                            ["work", "3-6 Work & Next Actions"],
+                            ["decisions", "7-8 Decisions & Questions"],
+                            ["code", "9-10 GitHub, Code Map & Docs"],
+                            ["gaps", "11-14 Risks, Gaps & Clarifications"],
+                          ] as const
+                        ).map(([k, lbl]) => (
+                          <button
+                            key={k}
+                            type="button"
+                            onClick={() => setActiveSectionTab(k)}
+                            className={`rounded border px-2 py-1 text-[11px] font-medium ${
+                              activeSectionTab === k
+                                ? "border-slate-900 bg-slate-900 text-white"
+                                : "border-slate-300 bg-white text-slate-700"
+                            }`}
+                          >
+                            {lbl}
+                          </button>
+                        ))}
+                      </div>
+                      <button
+                        type="button"
+                        disabled={regenerateMut.isPending}
+                        onClick={() => regenerateMut.mutate()}
+                        className="rounded border border-slate-300 bg-white px-2.5 py-1 text-[11px] font-medium text-slate-800 hover:bg-slate-100"
+                      >
+                        Regenerate Evidence Pack
+                      </button>
+                    </div>
+
+                    {latestVersion.approved_without_departing_member && (
+                      <div role="note" className="rounded border border-amber-300 bg-amber-50 p-2 text-amber-950">
+                        <strong>Disclosure:</strong> Current version approved without departing member participation.
+                      </div>
+                    )}
+
+                    {activeSectionTab === "context" && (
+                      <div className="space-y-1.5 rounded bg-white p-2.5">
+                        <div>
+                          <strong>Project Context:</strong> {String(latestVersion.content?.project_context ?? "")}
+                        </div>
+                        <div>
+                          <strong>Responsibilities ({((latestSections["2_departing_member_responsibilities"] as unknown[]) ?? []).length}):</strong>{" "}
+                          {JSON.stringify(latestSections["2_departing_member_responsibilities"] ?? latestVersion.content?.responsibilities ?? [])}
+                        </div>
+                      </div>
+                    )}
+                    {activeSectionTab === "work" && (
+                      <div className="space-y-1.5 rounded bg-white p-2.5">
+                        <div>
+                          <strong>Completed:</strong> {((latestSections["3_work_completed"] as unknown[]) ?? []).length} |{" "}
+                          <strong>In Progress:</strong> {((latestSections["4_work_in_progress"] as unknown[]) ?? []).length} |{" "}
+                          <strong>Blocked:</strong> {((latestSections["5_blocked_work"] as unknown[]) ?? []).length}
+                        </div>
+                        <div>
+                          <strong>Next Actions:</strong> {JSON.stringify(latestSections["6_next_actions"] ?? [])}
+                        </div>
+                      </div>
+                    )}
+                    {activeSectionTab === "decisions" && (
+                      <div className="space-y-1.5 rounded bg-white p-2.5">
+                        <div>
+                          <strong>Decisions (status preserved):</strong> {JSON.stringify(latestSections["7_decisions_and_rationale"] ?? latestVersion.content?.decisions ?? [])}
+                        </div>
+                        <div>
+                          <strong>Open Questions:</strong> {JSON.stringify(latestSections["8_open_questions"] ?? [])}
+                        </div>
+                      </div>
+                    )}
+                    {activeSectionTab === "code" && (
+                      <div className="space-y-1.5 rounded bg-white p-2.5">
+                        <div>
+                          <strong>GitHub &amp; Code Areas:</strong> {JSON.stringify(latestSections["9_technical_architecture_and_code_areas"] ?? {})}
+                        </div>
+                        <div>
+                          <strong>Relevant Docs &amp; Sources:</strong> {JSON.stringify(latestSections["10_relevant_documents_and_resources"] ?? [])}
+                        </div>
+                      </div>
+                    )}
+                    {activeSectionTab === "gaps" && (
+                      <div className="space-y-1.5 rounded bg-white p-2.5">
+                        <div>
+                          <strong>Dependencies &amp; Risks:</strong> {JSON.stringify(latestSections["11_dependencies_and_risks"] ?? [])}
+                        </div>
+                        <div>
+                          <strong>Knowledge Gaps:</strong> {JSON.stringify(latestSections["12_knowledge_gaps"] ?? latestVersion.content?.missing_knowledge ?? [])}
+                        </div>
+                        <div>
+                          <strong>Incoming Priorities &amp; Clarifications:</strong>{" "}
+                          {JSON.stringify({
+                            priorities: latestSections["13_recommended_incoming_priorities"] ?? [],
+                            clarifications: latestSections["14_items_requiring_human_clarification"] ?? [],
+                          })}
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                )}
+
+                {/* Create revised version with explicit task dispositions & proposed owners */}
                 <form
                   onSubmit={(e) => {
                     e.preventDefault();
@@ -251,10 +548,10 @@ export function HandoversPanel({
                   }}
                   className="space-y-2 rounded-lg border border-slate-200 bg-slate-50 p-3 text-xs"
                 >
-                  <div className="font-semibold text-slate-800">Create New Version &amp; Set Dispositions</div>
+                  <div className="font-semibold text-slate-800">Create New Version, Correct Content &amp; Set Dispositions</div>
                   {(tasksQuery.data ?? []).slice(0, 6).map((t) => (
-                    <div key={t.id} className="flex items-center justify-between gap-2">
-                      <span className="truncate text-slate-700">{t.title}</span>
+                    <div key={t.id} className="grid gap-1.5 rounded border border-slate-200 bg-white p-2 sm:grid-cols-4">
+                      <span className="truncate font-medium text-slate-800">{t.title}</span>
                       <select
                         aria-label={`Disposition for ${t.title}`}
                         value={taskDispositions[t.id] ?? ""}
@@ -269,8 +566,46 @@ export function HandoversPanel({
                         <option value="blocked">blocked</option>
                         <option value="drop">drop</option>
                       </select>
+                      <select
+                        aria-label={`Proposed owner for ${t.title}`}
+                        value={taskProposedOwners[t.id] ?? ""}
+                        onChange={(e) =>
+                          setTaskProposedOwners((prev) => ({ ...prev, [t.id]: e.target.value }))
+                        }
+                        className="rounded border border-slate-300 bg-white px-2 py-0.5 text-xs"
+                      >
+                        <option value="">Proposed owner...</option>
+                        {members.map((m) => (
+                          <option key={m.user_id} value={m.user_id}>
+                            {m.display_name}
+                          </option>
+                        ))}
+                      </select>
+                      <input
+                        aria-label={`Next action for ${t.title}`}
+                        placeholder="Required next action..."
+                        value={taskNextActions[t.id] ?? ""}
+                        onChange={(e) =>
+                          setTaskNextActions((prev) => ({ ...prev, [t.id]: e.target.value }))
+                        }
+                        className="rounded border border-slate-300 px-2 py-0.5 text-xs"
+                      />
                     </div>
                   ))}
+                  <div className="grid gap-2 sm:grid-cols-2">
+                    <input
+                      placeholder="Add correction / clarification note..."
+                      value={clarificationNote}
+                      onChange={(e) => setClarificationNote(e.target.value)}
+                      className="rounded border border-slate-300 bg-white px-2.5 py-1 text-xs"
+                    />
+                    <input
+                      placeholder="Flag unsupported claim (optional)..."
+                      value={flaggedClaim}
+                      onChange={(e) => setFlaggedClaim(e.target.value)}
+                      className="rounded border border-slate-300 bg-white px-2.5 py-1 text-xs"
+                    />
+                  </div>
                   <div className="flex gap-2 pt-1">
                     <input
                       placeholder="Change summary for new version"
@@ -280,6 +615,7 @@ export function HandoversPanel({
                     />
                     <button
                       type="submit"
+                      disabled={createVersionMut.isPending}
                       className="rounded border border-slate-300 bg-white px-3 py-1 font-medium text-slate-800 hover:bg-slate-100"
                     >
                       Save New Version
@@ -287,15 +623,49 @@ export function HandoversPanel({
                   </div>
                 </form>
 
+                {/* Review Submission & Change Requests */}
+                {latestVersion && !latestVersion.is_immutable && (
+                  <div className="flex flex-wrap items-center gap-2 rounded-lg border border-slate-200 bg-white p-3 text-xs">
+                    <input
+                      placeholder="Review notes or requested changes explanation..."
+                      value={reviewComment}
+                      onChange={(e) => setReviewComment(e.target.value)}
+                      className="min-w-52 flex-1 rounded border border-slate-300 px-2.5 py-1"
+                    />
+                    <button
+                      type="button"
+                      disabled={submitReviewMut.isPending}
+                      onClick={() => submitReviewMut.mutate()}
+                      className="rounded border border-slate-300 bg-slate-50 px-2.5 py-1 font-medium text-slate-800"
+                    >
+                      Submit for Review
+                    </button>
+                    <button
+                      type="button"
+                      disabled={!reviewComment.trim() || requestChangesMut.isPending}
+                      onClick={() => requestChangesMut.mutate()}
+                      className="rounded border border-rose-300 bg-rose-50 px-2.5 py-1 font-medium text-rose-800 disabled:opacity-50"
+                    >
+                      Request Changes
+                    </button>
+                  </div>
+                )}
+
                 {/* Versions List */}
                 {versionsQuery.data.map((ver) => (
                   <div key={ver.id} className="rounded-lg border border-slate-200 bg-slate-50 p-3 text-xs">
-                    <div className="flex items-center justify-between">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
                       <span className="font-semibold text-slate-800">
-                        v{ver.version_number} — {ver.change_summary}
+                        v{ver.version_number} — {ver.change_summary}{" "}
+                        {ver.is_immutable ? "(Immutable)" : "(Editable Draft)"}
                       </span>
                       <StatusBadge value={ver.status} />
                     </div>
+                    {ver.review_notes && (
+                      <div className="mt-1 rounded border border-rose-200 bg-rose-50 px-2 py-1 text-[11px] text-rose-900">
+                        Review note: {ver.review_notes}
+                      </div>
+                    )}
                     {ver.items.length > 0 && (
                       <div className="mt-2 flex flex-wrap gap-1.5">
                         {ver.items.map((it) => (
@@ -305,7 +675,7 @@ export function HandoversPanel({
                     )}
                     {ver.approvals.length > 0 && (
                       <div className="mt-2 text-[11px] text-slate-600">
-                        Approvals: {ver.approvals.map((a) => a.approval_type).join(", ")}
+                        Approvals: {ver.approvals.map((a) => `${a.approval_type} (${a.reason})`).join("; ")}
                       </div>
                     )}
                     {!ver.is_immutable && (
@@ -359,37 +729,80 @@ export function HandoversPanel({
                       </div>
                     )}
 
-                    {(ver.status === "approved" || ver.status === "published") && (
-                      <div className="mt-3 flex flex-wrap items-center gap-2 border-t border-slate-200 pt-2">
-                        <select
-                          aria-label={`Grant access to member for v${ver.version_number}`}
-                          value={granteeUserId}
-                          onChange={(e) => setGranteeUserId(e.target.value)}
-                          className="rounded border border-slate-300 bg-white px-2 py-1 text-xs"
-                        >
-                          <option value="">Select incoming member to grant...</option>
-                          {members.map((m) => (
-                            <option key={m.user_id} value={m.user_id}>
-                              {m.display_name} ({m.role})
-                            </option>
-                          ))}
-                        </select>
-                        <input
-                          type="number"
-                          min={1}
-                          max={180}
-                          value={grantDays}
-                          onChange={(e) => setGrantDays(Number(e.target.value) || 14)}
-                          className="w-20 rounded border border-slate-300 bg-white px-2 py-1 text-xs"
-                        />
-                        <button
-                          type="button"
-                          disabled={!granteeUserId}
-                          onClick={() => publishGrantMut.mutate(ver.id)}
-                          className="rounded bg-emerald-700 px-3 py-1 text-xs font-medium text-white disabled:opacity-50"
-                        >
-                          Publish &amp; Grant Access
-                        </button>
+                    {(ver.status === "approved" ||
+                      ver.status === "approved_without_departing_member" ||
+                      ver.status === "published") && (
+                      <div className="mt-3 space-y-2 border-t border-slate-200 pt-2">
+                        {/* Explicit Task Ownership Confirmation */}
+                        <div className="flex flex-wrap items-center gap-2">
+                          <select
+                            aria-label={`Transfer task for v${ver.version_number}`}
+                            value={transferTaskId}
+                            onChange={(e) => setTransferTaskId(e.target.value)}
+                            className="rounded border border-slate-300 bg-white px-2 py-1 text-xs"
+                          >
+                            <option value="">Select task to transfer owner...</option>
+                            {(tasksQuery.data ?? []).map((t) => (
+                              <option key={t.id} value={t.id}>
+                                {t.title} ({t.status})
+                              </option>
+                            ))}
+                          </select>
+                          <select
+                            aria-label={`Confirm new task owner for v${ver.version_number}`}
+                            value={transferOwnerId}
+                            onChange={(e) => setTransferOwnerId(e.target.value)}
+                            className="rounded border border-slate-300 bg-white px-2 py-1 text-xs"
+                          >
+                            <option value="">Select confirmed new owner...</option>
+                            {members.map((m) => (
+                              <option key={m.user_id} value={m.user_id}>
+                                {m.display_name} ({m.role})
+                              </option>
+                            ))}
+                          </select>
+                          <button
+                            type="button"
+                            disabled={!transferTaskId || !transferOwnerId || transferOwnershipMut.isPending}
+                            onClick={() => transferOwnershipMut.mutate(ver.id)}
+                            className="rounded border border-slate-900 bg-white px-2.5 py-1 text-xs font-medium text-slate-900 disabled:opacity-50"
+                          >
+                            Confirm &amp; Transfer Task Ownership
+                          </button>
+                        </div>
+
+                        {/* Publish & Grant Scoped Access */}
+                        <div className="flex flex-wrap items-center gap-2">
+                          <select
+                            aria-label={`Grant access to member for v${ver.version_number}`}
+                            value={granteeUserId}
+                            onChange={(e) => setGranteeUserId(e.target.value)}
+                            className="rounded border border-slate-300 bg-white px-2 py-1 text-xs"
+                          >
+                            <option value="">Select incoming member to grant...</option>
+                            {members.map((m) => (
+                              <option key={m.user_id} value={m.user_id}>
+                                {m.display_name} ({m.role})
+                              </option>
+                            ))}
+                          </select>
+                          <input
+                            type="number"
+                            min={1}
+                            max={90}
+                            value={grantDays}
+                            onChange={(e) => setGrantDays(Number(e.target.value) || 14)}
+                            className="w-20 rounded border border-slate-300 bg-white px-2 py-1 text-xs"
+                          />
+                          <button
+                            type="button"
+                            disabled={!granteeUserId || publishGrantMut.isPending}
+                            onClick={() => publishGrantMut.mutate(ver.id)}
+                            className="rounded bg-emerald-700 px-3 py-1 text-xs font-medium text-white disabled:opacity-50"
+                          >
+                            Publish &amp; Grant Access
+                          </button>
+                        </div>
                       </div>
                     )}
                   </div>
@@ -432,152 +845,6 @@ export function HandoversPanel({
           </div>
         ))}
       </div>
-    </section>
-  );
-}
-
-export function OnboardingPanel({ token, baseProjectPath, onError, onNotice }: Props) {
-  const qc = useQueryClient();
-  const [selectedHandoverId, setSelectedHandoverId] = useState("");
-  const [ackNotes, setAckNotes] = useState("");
-
-  const handoversQuery = useQuery({
-    queryKey: ["handovers", baseProjectPath],
-    enabled: Boolean(baseProjectPath),
-    queryFn: () => apiRequest<HandoverSummary[]>(`${baseProjectPath}/handovers`, { token }),
-  });
-
-  const activeHandoverId = selectedHandoverId || handoversQuery.data?.[0]?.id || "";
-
-  const onboardingQuery = useQuery({
-    queryKey: ["onboarding", baseProjectPath, activeHandoverId],
-    enabled: Boolean(baseProjectPath && activeHandoverId),
-    queryFn: () =>
-      apiRequest<OnboardingData>(`${baseProjectPath}/handovers/${activeHandoverId}/onboarding`, {
-        token,
-      }),
-  });
-
-  const ackMut = useMutation({
-    mutationFn: (versionId: string) =>
-      apiRequest(`${baseProjectPath}/handovers/${activeHandoverId}/acknowledge`, {
-        method: "POST",
-        token,
-        body: JSON.stringify({
-          handover_version_id: versionId,
-          notes: ackNotes.trim() || "Reviewed handover package and acknowledged continuity scope.",
-        }),
-      }),
-    onSuccess: () => {
-      onError(null);
-      onNotice("Handover receipt acknowledged.");
-      setAckNotes("");
-      qc.invalidateQueries({ queryKey: ["onboarding", baseProjectPath, activeHandoverId] });
-    },
-    onError: (err) => onError(err.message),
-  });
-
-  return (
-    <section className="space-y-4">
-      <div className="flex flex-wrap items-center gap-2 rounded-xl border border-slate-200 bg-white p-4">
-        <span className="text-xs font-semibold text-slate-700">Available Published Handovers:</span>
-        <select
-          aria-label="Select onboarding handover"
-          value={activeHandoverId}
-          onChange={(e) => setSelectedHandoverId(e.target.value)}
-          className="rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs"
-        >
-          {(handoversQuery.data ?? []).map((h) => (
-            <option key={h.id} value={h.id}>
-              {h.title} ({h.status})
-            </option>
-          ))}
-        </select>
-      </div>
-
-      {onboardingQuery.error && (
-        <div role="alert" className="rounded-xl border border-rose-200 bg-rose-50 p-4 text-xs text-rose-800">
-          {onboardingQuery.error instanceof Error
-            ? onboardingQuery.error.message
-            : "Onboarding handover access denied or unavailable."}
-        </div>
-      )}
-
-      {!handoversQuery.isLoading && (handoversQuery.data ?? []).length === 0 && (
-        <div role="status" className="rounded-xl border border-amber-200 bg-amber-50 p-4 text-xs text-amber-900">
-          No active published handover grants are currently available for your account.
-        </div>
-      )}
-
-      {onboardingQuery.data && (
-        <div className="space-y-4 rounded-xl border border-slate-200 bg-white p-5">
-          <div className="flex items-center justify-between">
-            <h3 className="text-base font-semibold text-slate-900">
-              Incoming Member Onboarding Package (v{onboardingQuery.data.version_number})
-            </h3>
-            <StatusBadge value="published" />
-          </div>
-
-          {(onboardingQuery.data.task_dispositions ?? []).length > 0 && (
-            <div className="space-y-2">
-              <div className="text-xs font-semibold text-slate-700">Task Dispositions</div>
-              {onboardingQuery.data.task_dispositions.map((it) => (
-                <div
-                  key={it.task_id}
-                  className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-slate-100 bg-slate-50 p-2.5 text-xs"
-                >
-                  <span>Task {it.task_id} ({it.task_status_snapshot})</span>
-                  <StatusBadge value={it.disposition} kind="disposition" />
-                </div>
-              ))}
-            </div>
-          )}
-
-          {(onboardingQuery.data.starter_plan ?? []).length > 0 && (
-            <div className="space-y-1.5">
-              <div className="text-xs font-semibold text-slate-700">Onboarding Starter Plan</div>
-              {onboardingQuery.data.starter_plan.map((step) => (
-                <div key={step.day} className="rounded bg-slate-50 px-2.5 py-1.5 text-xs text-slate-700">
-                  <strong>{step.day}:</strong> {step.focus}
-                </div>
-              ))}
-            </div>
-          )}
-
-          <pre className="max-h-64 overflow-auto rounded-lg border border-slate-100 bg-slate-50 p-3 text-[11px] text-slate-700">
-            {JSON.stringify(onboardingQuery.data.content, null, 2)}
-          </pre>
-
-          <form
-            onSubmit={(e) => {
-              e.preventDefault();
-              if (onboardingQuery.data) {
-                ackMut.mutate(onboardingQuery.data.version_id);
-              }
-            }}
-            className="flex flex-wrap gap-2 border-t border-slate-100 pt-3"
-          >
-            <input
-              placeholder="Acknowledgement notes..."
-              value={ackNotes}
-              onChange={(e) => setAckNotes(e.target.value)}
-              className="flex-1 rounded-lg border border-slate-300 px-3 py-1.5 text-xs"
-            />
-            <button
-              type="submit"
-              className="rounded-lg bg-slate-900 px-4 py-1.5 text-xs font-medium text-white"
-            >
-              Acknowledge Handover
-            </button>
-          </form>
-
-          {onboardingQuery.data.acknowledged && (
-            <div className="text-xs font-medium text-emerald-700">
-              Handover receipt status: Acknowledged
-            </div>
-          )}
-        </div>
-      )}
     </section>
   );
 }

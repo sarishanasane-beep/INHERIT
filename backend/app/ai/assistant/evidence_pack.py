@@ -43,6 +43,8 @@ def build_evidence_pack(
     max_items: int = DEFAULT_MAX_EVIDENCE_ITEMS,
     max_context_chars: int = DEFAULT_MAX_CONTEXT_CHARS,
     plan: RetrievalPlan | None = None,
+    allowed_record_types: set[str] | None = None,
+    allowed_handover_version_ids: set[str] | None = None,
 ) -> EvidencePack:
     """Retrieve, filter, deduplicate, categorize, and budget-bound permitted evidence."""
     active_plan = plan or build_retrieval_plan(query)
@@ -95,6 +97,28 @@ def build_evidence_pack(
         return (is_unresolved, -hit.score, hit.record_type, hit.record_id)
 
     for hit in sorted(candidates, key=_priority_key):
+        if allowed_record_types is not None and hit.record_type not in allowed_record_types:
+            excluded_notes.append(
+                ExcludedEvidenceNote(
+                    record_type=hit.record_type,
+                    record_id=hit.record_id,
+                    reason="unauthorized_handover",
+                )
+            )
+            continue
+        if (
+            allowed_handover_version_ids is not None
+            and hit.record_type == "handover"
+            and hit.record_id not in allowed_handover_version_ids
+        ):
+            excluded_notes.append(
+                ExcludedEvidenceNote(
+                    record_type=hit.record_type,
+                    record_id=hit.record_id,
+                    reason="unauthorized_handover",
+                )
+            )
+            continue
         if hit.chunk_id and hit.source_id:
             ch_key = (hit.source_id, hit.chunk_id)
             if ch_key in seen_chunk_keys:

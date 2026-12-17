@@ -349,7 +349,7 @@ test.describe("INHERIT Core Continuity Journeys (A-F)", () => {
     await signInUi(page, ws.incomingEmail, `Incoming ${suffix}`);
     await navBtn(page, /^onboarding$/i).click();
     await expect(page.getByText(/incoming member onboarding package \(v2\)/i)).toBeVisible();
-    await expect(page.getByText(/disposition: needs rework/i)).toBeVisible();
+    await expect(page.getByText(/disposition: needs rework/i).first()).toBeVisible();
 
     await page.getByPlaceholder(/acknowledgement notes/i).fill("Reviewed sink contract.");
     await page.getByRole("button", { name: /acknowledge handover/i }).click();
@@ -542,5 +542,124 @@ test.describe("INHERIT Core Continuity Journeys (A-F)", () => {
     await page.getByPlaceholder(/ask a question/i).fill("What changed in auth_oidc and migration 0009 recently?");
     await page.getByRole("button", { name: /^ask$/i }).click();
     await expect(page.getByRole("button", { name: /\[github_/i }).first()).toBeVisible();
+  });
+
+  test("Journey J: Complete Member Handover and Incoming Onboarding", async ({
+    page,
+    request,
+  }) => {
+    const suffix = uid("jj");
+    const ws = await seedIsolatedWorkspace(request, suffix);
+
+    // Seed project task (assigned to departing dev), decision, and source evidence
+    const tResp = await request.post(
+      `${BACKEND_URL}/organizations/${ws.orgId}/projects/${ws.projId}/tasks`,
+      {
+        headers: { Authorization: `Bearer ${ws.leadToken}` },
+        data: {
+          title: `Ed25519 Token Rotation ${suffix}`,
+          description: "Rotate signing keys every 24h in staging first.",
+          assignee_user_id: ws.departingId,
+        },
+      }
+    );
+    expect(tResp.status()).toBe(201);
+    const taskObj = await tResp.json();
+
+    const dResp = await request.post(
+      `${BACKEND_URL}/organizations/${ws.orgId}/projects/${ws.projId}/decisions`,
+      {
+        headers: { Authorization: `Bearer ${ws.leadToken}` },
+        data: {
+          title: `Adopt Ed25519 Tokens ${suffix}`,
+          context: "Token signing",
+          problem: "RSA size overhead",
+          chosen_solution: "Ed25519 signatures",
+          rationale: "Compact keys and deterministic verification across gateway nodes.",
+          status: "accepted",
+        },
+      }
+    );
+    expect(dResp.status()).toBe(201);
+
+    await signInUi(page, ws.leadEmail, `Lead ${suffix}`);
+
+    // Step 2-4: Inspect departing member's Knowledge Card & initiate handover
+    await navBtn(page, /team & cards/i).click();
+    const depCardBtn = page
+      .locator("div")
+      .filter({ hasText: ws.departingEmail })
+      .getByRole("button", { name: /knowledge card/i })
+      .first();
+    await depCardBtn.click();
+    await expect(page.getByText(/Knowledge Coverage Overview/i)).toBeVisible();
+    await page.getByRole("button", { name: /initiate handover/i }).click();
+
+    // Step 5: Initiate handover draft & verify structured evidence-backed sections
+    await page.getByLabel(/handover reason/i).selectOption("ownership_transfer");
+    await page.getByPlaceholder(/new handover title/i).fill(`Security Lead Handover ${suffix}`);
+    await page.getByRole("button", { name: /create handover draft/i }).click();
+    await expect(page.getByText(`Security Lead Handover ${suffix}`)).toBeVisible();
+    await page.getByRole("button", { name: /review versions/i }).click();
+    await expect(page.getByRole("button", { name: /1-2 context & responsibilities/i })).toBeVisible();
+
+    // Step 6-8: Review, correct with task disposition + next action, submit for review & approve v2
+    await page.getByLabel(`Disposition for Ed25519 Token Rotation ${suffix}`).selectOption("needs_rework");
+    await page.getByLabel(`Next action for Ed25519 Token Rotation ${suffix}`).fill("Rotate staging key alias before prod deploy.");
+    await page.getByPlaceholder(/add correction \/ clarification note/i).fill("Staging rotation must run first.");
+    await page.getByPlaceholder(/change summary for new version/i).fill("Added rework disposition and rotation next step.");
+    await page.getByRole("button", { name: /save new version/i }).click();
+    await expect(page.getByText(/v2 — Added rework disposition/i)).toBeVisible();
+
+    await page.getByRole("button", { name: /submit for review/i }).click();
+    await expect(page.getByRole("status")).toHaveText(/submitted for review/i);
+
+    await page.getByRole("button", { name: /approve version/i }).first().click();
+    await expect(page.getByText(/approved/i).first()).toBeVisible();
+
+    // Step 9-10: Explicitly transfer task ownership & grant scoped temporary access to incoming member
+    await page.getByLabel(/transfer task for v2/i).selectOption(taskObj.id);
+    await page.getByLabel(/confirm new task owner for v2/i).selectOption(ws.incomingId);
+    await page.getByRole("button", { name: /confirm & transfer task ownership/i }).click();
+    await expect(page.getByRole("status")).toHaveText(/task ownership transfer confirmed/i);
+
+    await page.getByLabel(/grant access to member for v2/i).selectOption(ws.incomingId);
+    await page.getByRole("button", { name: /publish & grant access/i }).click();
+    await expect(page.getByText(/Handover Access Grants/i)).toBeVisible();
+
+    // Step 11-15: Sign in as incoming member -> inspect Onboarding, Day 1/Week 1, ask scoped Q&A + citation, verify access boundary & unauthorized denial
+    await signOutUi(page);
+    await signInUi(page, ws.incomingEmail, `Incoming ${suffix}`);
+    await navBtn(page, /^onboarding$/i).click();
+
+    await expect(page.getByText(/Day 1 Onboarding Plan/i)).toBeVisible();
+    await expect(page.getByText(/Week 1 Prioritized Plan/i)).toBeVisible();
+    await expect(page.getByText(/Temporary scoped access expires/i)).toBeVisible();
+
+    await page.getByLabel(/ask a handover question/i).fill("Why did we adopt Ed25519 tokens?");
+    await page.getByRole("button", { name: /ask handover q&a/i }).click();
+    await expect(page.getByText(/not a live response from the departing member/i)).toBeVisible();
+    await expect(page.getByRole("button", { name: /\[decision\]/i }).first()).toBeVisible();
+    await page.getByRole("button", { name: /\[decision\]/i }).first().click();
+    await expect(page.getByText(/Inspecting Source:/i)).toBeVisible();
+
+    // Incoming member acknowledges handover and remains denied from unrestricted project tasks
+    await page.getByPlaceholder(/acknowledgement notes/i).fill("Reviewed Day 1 and Week 1 plans.");
+    await page.getByRole("button", { name: /acknowledge handover/i }).click();
+    await expect(page.getByText(/Handover receipt status: Acknowledged/i)).toBeVisible();
+
+    const deniedTasks = await request.get(
+      `${BACKEND_URL}/organizations/${ws.orgId}/projects/${ws.projId}/tasks`,
+      { headers: { Authorization: `Bearer ${ws.incomingToken}` } }
+    );
+    expect(deniedTasks.status()).toBe(403);
+
+    // Step 15: Outside user from another org cannot access this handover
+    const outsider = await apiDevLogin(request, `out-${suffix}@other.local`, "Outsider");
+    const hoResp = await request.get(
+      `${BACKEND_URL}/organizations/${ws.orgId}/projects/${ws.projId}/handovers`,
+      { headers: { Authorization: `Bearer ${outsider.token}` } }
+    );
+    expect([403, 404]).toContain(hoResp.status());
   });
 });

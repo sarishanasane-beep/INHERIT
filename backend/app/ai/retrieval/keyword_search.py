@@ -599,8 +599,8 @@ def collect_project_evidence_candidates(
             if parent_ho is None:
                 continue
             is_permitted_hv = (
-                hv.status in {"approved", "published"}
-                or parent_ho.status in {"approved", "published"}
+                hv.status in {"approved", "approved_without_departing_member", "published"}
+                or parent_ho.status in {"approved", "approved_without_departing_member", "published"}
                 or hv.id in granted_version_ids
             )
             if not is_permitted_hv:

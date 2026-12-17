@@ -9,7 +9,8 @@
    - Organization owners/admins do NOT automatically gain access to private project conversations or member-to-AI chats.
    - Member-to-AI assistant conversations are scoped to `owner_user_id == current_user.id` unless explicitly shared; frontend sign-out also clears React Query cache and `inherit_assistant_convo_*` session keys.
    - Citation provenance lookups (`GET .../assistant/conversations/{conversation_id}/citations/{record_id}`) re-verify thread ownership and live source validity (excluding quarantined, deleted, tampered, or cross-tenant sources).
-   - Incoming handover recipients receive temporary, `HandoverAccessGrant`-scoped read access only to published/approved handover versions.
+   - Incoming handover recipients receive temporary, `HandoverAccessGrant`-scoped read access (`expires_at`, `revoked_at`, `scope_json`) only to published/approved handover versions and scoped Q&A; expired or revoked grants fail closed across handover listing, versions, onboarding, scoped `/ask`, and citation lookups.
+   - Explicit human confirmation (`confirm_reassignment=true` + admin role + approved/published version) is required before handover task ownership transfers mutate `Task.assignee_user_id`.
 5. **Upload & Markdown Security:**
    - Allowlisted extensions and MIME types, strict file size caps, randomized UUID storage keys (never trust client filenames or expose local filesystem paths), and `Content-Disposition: attachment` / `X-Content-Type-Options: nosniff` on downloads.
    - Malware scanning hook interface before marking documents processed.

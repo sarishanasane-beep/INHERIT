@@ -385,3 +385,9 @@ class MemberKnowledgeCard(Base, UUIDPrimaryKeyMixin, TimestampMixin, Organizatio
     open_work_json: Mapped[str] = mapped_column(Text, default="[]", nullable=False)
     supporting_source_ids_json: Mapped[str] = mapped_column(Text, default="[]", nullable=False)
     dispute_notes: Mapped[str | None] = mapped_column(Text, nullable=True)
+    card_payload_json: Mapped[str] = mapped_column(
+        Text, default="{}", server_default="{}", nullable=False
+    )
+    last_refreshed_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
