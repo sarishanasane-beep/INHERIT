@@ -519,8 +519,8 @@ test.describe("INHERIT Core Continuity Journeys (A-F)", () => {
 
     // 3. Inspect commit & changed files
     await page.getByRole("button", { name: /Harden OIDC gateway token rotation/i }).first().click();
-    await expect(page.getByText("backend/app/security/auth_oidc.py")).toBeVisible();
-    await expect(page.getByText("backend/migrations/versions/20261210_0009_oidc_rotation.py")).toBeVisible();
+    await expect(page.getByText("backend/app/security/auth_oidc.py", { exact: true })).toBeVisible();
+    await expect(page.getByText("backend/migrations/versions/20261210_0009_oidc_rotation.py", { exact: true })).toBeVisible();
 
     // 4. Confirm or suggest & confirm a relationship to the task
     const confirmBtn = page.getByRole("button", { name: /confirm link/i }).first();
