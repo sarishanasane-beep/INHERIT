@@ -642,3 +642,23 @@ class ContributionLinkReviewRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
     action: Literal["confirm", "reject", "supersede"]
     notes: str = Field(default="", max_length=2000)
+
+
+class RiskEvaluateRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    stale_decision_days: int | None = Field(default=None, ge=1, le=3650)
+    stale_document_days: int | None = Field(default=None, ge=1, le=3650)
+    stale_fact_days: int | None = Field(default=None, ge=1, le=3650)
+    large_change_line_threshold: int | None = Field(default=None, ge=10, le=50000)
+    defer_to_worker: bool = False
+
+
+class RecommendationActionRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    action: Literal["accept", "dismiss", "complete", "reopen"]
+
+
+class ProactiveAlertActionRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    action: Literal["acknowledge", "dismiss", "resolve"]
+    resolution_reason: str | None = Field(default=None, max_length=300)

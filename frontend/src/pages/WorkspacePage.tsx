@@ -1,6 +1,8 @@
 import { useEffect, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
+  Activity,
+  AlertTriangle,
   BookOpen,
   CheckSquare,
   FileText,
@@ -32,6 +34,8 @@ import {
 } from "../features/workspace/HandoversOnboardingPanels";
 import { KnowledgePanel } from "../features/workspace/KnowledgePanel";
 import { OverviewPanel, TeamMembersPanel } from "../features/workspace/OverviewTeamPanel";
+import { ProjectIntelligencePanel } from "../features/workspace/ProjectIntelligencePanel";
+import { RisksPanel } from "../features/workspace/RisksPanel";
 import { TasksPanel } from "../features/workspace/TasksPanel";
 import { apiRequest } from "../lib/api";
 import type { NotificationItem, Organization, Project } from "../types/api";
@@ -47,6 +51,8 @@ export type WorkspaceTabId =
   | "decisions"
   | "questions"
   | "code-map"
+  | "intelligence"
+  | "risks"
   | "handovers"
   | "onboarding";
 
@@ -79,6 +85,8 @@ const TAB_GROUPS: {
   {
     group: "Continuity & Handovers",
     items: [
+      { id: "intelligence", label: "Project Intelligence", icon: Activity },
+      { id: "risks", label: "Risks", icon: AlertTriangle },
       { id: "handovers", label: "Handovers", icon: RefreshCw },
       { id: "onboarding", label: "Onboarding", icon: UserCheck },
     ],
@@ -716,6 +724,25 @@ export function WorkspacePage() {
               <CodeMapPanel
                 token={token}
                 baseProjectPath={baseProjectPath}
+                onError={setActionError}
+                onNotice={setActionNotice}
+              />
+            )}
+            {activeTab === "intelligence" && (
+              <ProjectIntelligencePanel
+                token={token}
+                baseProjectPath={baseProjectPath}
+                viewerRole={activeProject?.role ?? "member"}
+                onNavigateTab={(tabId) => setActiveTab(tabId as TabId)}
+                onError={setActionError}
+                onNotice={setActionNotice}
+              />
+            )}
+            {activeTab === "risks" && (
+              <RisksPanel
+                token={token}
+                baseProjectPath={baseProjectPath}
+                viewerRole={activeProject?.role ?? "member"}
                 onError={setActionError}
                 onNotice={setActionNotice}
               />

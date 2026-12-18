@@ -392,6 +392,28 @@ def process_single_job(
                         organization_id=job.organization_id,
                         project_id=job.project_id,
                     )
+                elif job.job_type == "evaluate_project_intelligence":
+                    from backend.app.services.alert_engine import evaluate_proactive_alerts
+                    from backend.app.services.recommendation_engine import generate_project_recommendations
+                    from backend.app.services.risk_engine import evaluate_project_risks
+
+                    if not job.project_id:
+                        raise ValueError("evaluate_project_intelligence requires project_id.")
+                    evaluate_project_risks(
+                        db,
+                        organization_id=job.organization_id,
+                        project_id=job.project_id,
+                    )
+                    generate_project_recommendations(
+                        db,
+                        organization_id=job.organization_id,
+                        project_id=job.project_id,
+                    )
+                    evaluate_proactive_alerts(
+                        db,
+                        organization_id=job.organization_id,
+                        project_id=job.project_id,
+                    )
                 else:
                     raise ValueError(f"Unsupported job_type '{job.job_type}'.")
 

@@ -60,7 +60,10 @@ from backend.app.schemas.api import (
     KnowledgeFactReviewRequest,
     MemberCardDisputeRequest,
     OnboardingPlanUpdateRequest,
+    ProactiveAlertActionRequest,
     QuestionCreate,
+    RecommendationActionRequest,
+    RiskEvaluateRequest,
     SourceChunkOut,
 )
 from backend.app.security.rbac import (
@@ -72,8 +75,27 @@ from backend.app.security.rbac import (
     require_project_in_org,
     require_project_member,
 )
+from backend.app.services.alert_engine import (
+    evaluate_proactive_alerts,
+    list_proactive_alerts,
+    serialize_proactive_alert,
+    update_proactive_alert_status,
+)
 from backend.app.services.audit import record_audit_log
+from backend.app.services.dependency_engine import compute_project_dependencies
 from backend.app.services.handover_intelligence import build_onboarding_plan
+from backend.app.services.health_engine import assess_project_health
+from backend.app.services.recommendation_engine import (
+    generate_project_recommendations,
+    list_project_recommendations,
+    serialize_recommendation,
+    update_recommendation_status,
+)
+from backend.app.services.risk_engine import (
+    RiskEngineConfig,
+    evaluate_project_risks,
+    list_project_risks,
+)
 from backend.app.services.handover_service import (
     acknowledge_handover_version,
     approve_handover_version,
@@ -2068,3 +2090,396 @@ def acknowledge_handover(
         payload.notes,
     )
     return {"id": ack.id, "acknowledged": True, "handover_version_id": version.id}
+
+
+@router.get("/risks")
+def get_project_risks_endpoint(
+    organization_id: str,
+    project_id: str,
+    category: str | None = Query(
+        default=None,
+        pattern="^(documentation|ownership|knowledge_coverage|freshness|consistency)$",
+    ),
+    severity: str | None = Query(default=None, pattern="^(critical|high|medium|low)$"),
+    status: str | None = Query(default=None, pattern="^(open|resolved)$"),
+    limit: int = Query(default=50, ge=1, le=200),
+    offset: int = Query(default=0, ge=0),
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> dict:
+    require_project_member(
+        db,
+        organization_id,
+        project_id,
+        current_user,
+        allowed_roles=PROJECT_STANDARD_ROLES,
+    )
+    activate_tenant_context(db, organization_id)
+    return list_project_risks(
+        db,
+        organization_id=organization_id,
+        project_id=project_id,
+        category=category,
+        severity=severity,
+        status=status,
+        limit=limit,
+        offset=offset,
+    )
+
+
+@router.post("/risks/evaluate")
+def evaluate_project_risks_endpoint(
+    organization_id: str,
+    project_id: str,
+    payload: RiskEvaluateRequest | None = None,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> dict:
+    require_project_member(
+        db,
+        organization_id,
+        project_id,
+        current_user,
+        allowed_roles=PROJECT_WRITE_ROLES,
+    )
+    activate_tenant_context(db, organization_id)
+    defaults = RiskEngineConfig()
+    cfg = RiskEngineConfig(
+        stale_decision_days=payload.stale_decision_days if payload and payload.stale_decision_days is not None else defaults.stale_decision_days,
+        stale_document_days=payload.stale_document_days if payload and payload.stale_document_days is not None else defaults.stale_document_days,
+        stale_fact_days=payload.stale_fact_days if payload and payload.stale_fact_days is not None else defaults.stale_fact_days,
+        large_change_line_threshold=(
+            payload.large_change_line_threshold
+            if payload and payload.large_change_line_threshold is not None
+            else defaults.large_change_line_threshold
+        ),
+    )
+    result = evaluate_project_risks(
+        db,
+        organization_id=organization_id,
+        project_id=project_id,
+        config=cfg,
+    )
+    record_audit_log(
+        db,
+        organization_id=organization_id,
+        actor_user_id=current_user.id,
+        action="project_risks.evaluate",
+        resource_type="project",
+        resource_id=project_id,
+        project_id=project_id,
+        metadata={
+            "created_count": result["created_count"],
+            "updated_count": result["updated_count"],
+            "resolved_count": result["resolved_count"],
+            "open_count": result["open_count"],
+        },
+    )
+    return result
+
+
+@router.get("/dependencies")
+def get_project_dependencies_endpoint(
+    organization_id: str,
+    project_id: str,
+    classification: str | None = Query(default=None, pattern="^(explicit|inferred|unknown)$"),
+    member_id: str | None = Query(default=None, max_length=36),
+    limit: int = Query(default=100, ge=1, le=200),
+    offset: int = Query(default=0, ge=0),
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> dict:
+    require_project_member(
+        db,
+        organization_id,
+        project_id,
+        current_user,
+        allowed_roles=PROJECT_STANDARD_ROLES,
+    )
+    activate_tenant_context(db, organization_id)
+    return compute_project_dependencies(
+        db,
+        organization_id=organization_id,
+        project_id=project_id,
+        classification=classification,
+        member_id=member_id,
+        limit=limit,
+        offset=offset,
+    )
+
+
+@router.get("/health")
+def get_project_health_endpoint(
+    organization_id: str,
+    project_id: str,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> dict:
+    require_project_member(
+        db,
+        organization_id,
+        project_id,
+        current_user,
+        allowed_roles=PROJECT_STANDARD_ROLES,
+    )
+    activate_tenant_context(db, organization_id)
+    return assess_project_health(
+        db,
+        organization_id=organization_id,
+        project_id=project_id,
+    )
+
+
+@router.get("/recommendations")
+def get_project_recommendations_endpoint(
+    organization_id: str,
+    project_id: str,
+    status: str | None = Query(
+        default=None,
+        pattern="^(open|accepted|dismissed|completed|expired|superseded)$",
+    ),
+    priority: str | None = Query(default=None, pattern="^(critical|high|medium|low)$"),
+    category: str | None = Query(
+        default=None,
+        pattern="^(documentation|ownership|knowledge_coverage|freshness|consistency|handover)$",
+    ),
+    limit: int = Query(default=50, ge=1, le=200),
+    offset: int = Query(default=0, ge=0),
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> dict:
+    require_project_member(
+        db,
+        organization_id,
+        project_id,
+        current_user,
+        allowed_roles=PROJECT_STANDARD_ROLES,
+    )
+    activate_tenant_context(db, organization_id)
+    return list_project_recommendations(
+        db,
+        organization_id=organization_id,
+        project_id=project_id,
+        status=status,
+        priority=priority,
+        category=category,
+        limit=limit,
+        offset=offset,
+    )
+
+
+@router.post("/recommendations/generate")
+def generate_project_recommendations_endpoint(
+    organization_id: str,
+    project_id: str,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> dict:
+    require_project_member(
+        db,
+        organization_id,
+        project_id,
+        current_user,
+        allowed_roles=PROJECT_WRITE_ROLES,
+    )
+    activate_tenant_context(db, organization_id)
+    result = generate_project_recommendations(
+        db,
+        organization_id=organization_id,
+        project_id=project_id,
+    )
+    record_audit_log(
+        db,
+        organization_id=organization_id,
+        actor_user_id=current_user.id,
+        action="project_recommendations.generate",
+        resource_type="project",
+        resource_id=project_id,
+        project_id=project_id,
+        metadata={
+            "created_count": result["created_count"],
+            "updated_count": result["updated_count"],
+            "expired_count": result["expired_count"],
+        },
+    )
+    return result
+
+
+@router.post("/recommendations/{recommendation_id}/action")
+def act_on_recommendation_endpoint(
+    organization_id: str,
+    project_id: str,
+    recommendation_id: str,
+    payload: RecommendationActionRequest,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> dict:
+    require_project_member(
+        db,
+        organization_id,
+        project_id,
+        current_user,
+        allowed_roles=PROJECT_WRITE_ROLES,
+    )
+    activate_tenant_context(db, organization_id)
+    rec = update_recommendation_status(
+        db,
+        organization_id=organization_id,
+        project_id=project_id,
+        recommendation_id=recommendation_id,
+        action=payload.action,
+        actor_user_id=current_user.id,
+    )
+    if rec is None:
+        raise NotFoundError("Recommendation not found.")
+    record_audit_log(
+        db,
+        organization_id=organization_id,
+        actor_user_id=current_user.id,
+        action=f"project_recommendation.{payload.action}",
+        resource_type="project_recommendation",
+        resource_id=rec.id,
+        project_id=project_id,
+        metadata={"status": rec.status},
+    )
+    return serialize_recommendation(rec)
+
+
+@router.get("/alerts")
+def get_proactive_alerts_endpoint(
+    organization_id: str,
+    project_id: str,
+    status: str | None = Query(default=None, pattern="^(new|acknowledged|dismissed|resolved|expired)$"),
+    severity: str | None = Query(default=None, pattern="^(critical|high|medium|low)$"),
+    limit: int = Query(default=50, ge=1, le=200),
+    offset: int = Query(default=0, ge=0),
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> dict:
+    require_project_member(
+        db,
+        organization_id,
+        project_id,
+        current_user,
+        allowed_roles=PROJECT_STANDARD_ROLES,
+    )
+    activate_tenant_context(db, organization_id)
+    return list_proactive_alerts(
+        db,
+        organization_id=organization_id,
+        project_id=project_id,
+        recipient_user_id=current_user.id,
+        status=status,
+        severity=severity,
+        limit=limit,
+        offset=offset,
+    )
+
+
+@router.post("/alerts/{alert_id}/action")
+def act_on_proactive_alert_endpoint(
+    organization_id: str,
+    project_id: str,
+    alert_id: str,
+    payload: ProactiveAlertActionRequest,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> dict:
+    require_project_member(
+        db,
+        organization_id,
+        project_id,
+        current_user,
+        allowed_roles=PROJECT_STANDARD_ROLES,
+    )
+    activate_tenant_context(db, organization_id)
+    alert = update_proactive_alert_status(
+        db,
+        organization_id=organization_id,
+        project_id=project_id,
+        alert_id=alert_id,
+        recipient_user_id=current_user.id,
+        action=payload.action,
+        resolution_reason=payload.resolution_reason,
+    )
+    if alert is None:
+        raise NotFoundError("Proactive alert not found.")
+    record_audit_log(
+        db,
+        organization_id=organization_id,
+        actor_user_id=current_user.id,
+        action=f"proactive_alert.{payload.action}",
+        resource_type="proactive_alert",
+        resource_id=alert.id,
+        project_id=project_id,
+        metadata={"status": alert.status},
+    )
+    return serialize_proactive_alert(alert)
+
+
+@router.post("/intelligence/evaluate")
+def evaluate_full_project_intelligence_endpoint(
+    organization_id: str,
+    project_id: str,
+    payload: RiskEvaluateRequest | None = None,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> dict:
+    require_project_member(
+        db,
+        organization_id,
+        project_id,
+        current_user,
+        allowed_roles=PROJECT_WRITE_ROLES,
+    )
+    activate_tenant_context(db, organization_id)
+    if payload and payload.defer_to_worker:
+        from worker.runner import enqueue_tenant_job
+
+        job = enqueue_tenant_job(
+            db,
+            organization_id=organization_id,
+            project_id=project_id,
+            job_type="evaluate_project_intelligence",
+            payload={"actor_user_id": current_user.id},
+            idempotency_key=f"intel-eval-{project_id}-{utc_now().strftime('%Y%m%d%H')}",
+        )
+        return {"queued": True, "job_id": job.id, "status": job.status}
+
+    defaults = RiskEngineConfig()
+    cfg = RiskEngineConfig(
+        stale_decision_days=payload.stale_decision_days if payload and payload.stale_decision_days is not None else defaults.stale_decision_days,
+        stale_document_days=payload.stale_document_days if payload and payload.stale_document_days is not None else defaults.stale_document_days,
+        stale_fact_days=payload.stale_fact_days if payload and payload.stale_fact_days is not None else defaults.stale_fact_days,
+        large_change_line_threshold=(
+            payload.large_change_line_threshold
+            if payload and payload.large_change_line_threshold is not None
+            else defaults.large_change_line_threshold
+        ),
+    )
+    risks_res = evaluate_project_risks(db, organization_id=organization_id, project_id=project_id, config=cfg)
+    recs_res = generate_project_recommendations(db, organization_id=organization_id, project_id=project_id)
+    alerts_res = evaluate_proactive_alerts(db, organization_id=organization_id, project_id=project_id)
+    health_res = assess_project_health(db, organization_id=organization_id, project_id=project_id)
+    record_audit_log(
+        db,
+        organization_id=organization_id,
+        actor_user_id=current_user.id,
+        action="project_intelligence.evaluate",
+        resource_type="project",
+        resource_id=project_id,
+        project_id=project_id,
+        metadata={
+            "open_risks": risks_res["open_count"],
+            "recommendations_created": recs_res["created_count"],
+            "alerts_created": alerts_res["created_count"],
+            "health_status": health_res["overall_status"],
+        },
+    )
+    return {
+        "queued": False,
+        "risks": risks_res,
+        "recommendations": recs_res,
+        "alerts": alerts_res,
+        "health": health_res,
+    }

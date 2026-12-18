@@ -693,3 +693,178 @@ export interface NotificationItem {
   is_read: boolean;
   created_at: string;
 }
+
+export interface RiskEvidenceRef {
+  type: string;
+  id: string;
+  label: string;
+}
+
+export interface ProjectRiskItem {
+  id: string;
+  organization_id: string;
+  project_id: string;
+  risk_key: string;
+  category: "documentation" | "ownership" | "knowledge_coverage" | "freshness" | "consistency";
+  risk_type: string;
+  severity: "critical" | "high" | "medium" | "low";
+  status: "open" | "resolved";
+  title: string;
+  description: string;
+  subject_type: string;
+  subject_id: string;
+  evidence_classification: "explicit" | "inferred" | "insufficient";
+  evidence_refs: RiskEvidenceRef[];
+  recommended_action: string;
+  first_detected_at: string;
+  last_detected_at: string;
+  resolved_at: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface ProjectRiskListResponse {
+  total: number;
+  limit: number;
+  offset: number;
+  items: ProjectRiskItem[];
+}
+
+export interface ProjectRiskEvaluateResponse {
+  evaluated_at: string;
+  created_count: number;
+  updated_count: number;
+  resolved_count: number;
+  open_count: number;
+  items: ProjectRiskItem[];
+}
+
+export interface ProjectDependencyItem {
+  id: string;
+  source_type: string;
+  source_id: string;
+  source_label: string;
+  target_type: string;
+  target_id: string;
+  target_label: string;
+  relationship_type: string;
+  classification: "explicit" | "inferred" | "unknown";
+  confidence: number;
+  evidence_strength: "explicit" | "inferred" | "insufficient";
+  supporting_evidence: RiskEvidenceRef[];
+  last_observed_at: string | null;
+  risk_refs: Array<{ id: string; risk_key: string; severity: string; title: string }>;
+}
+
+export interface KnowledgeConcentrationItem {
+  concentration_type: string;
+  area_type: string;
+  area_id: string;
+  area_label: string;
+  member_user_id: string;
+  member_label: string;
+  classification: "explicit" | "inferred";
+  basis: string;
+  caveat: string;
+}
+
+export interface ProjectDependenciesResponse {
+  total: number;
+  limit: number;
+  offset: number;
+  summary: {
+    explicit_count: number;
+    inferred_count: number;
+    unknown_count: number;
+    concentration_count: number;
+  };
+  items: ProjectDependencyItem[];
+  concentrations: KnowledgeConcentrationItem[];
+}
+
+export interface HealthDimensionItem {
+  dimension: string;
+  label: string;
+  status: "healthy" | "attention_required" | "at_risk" | "insufficient_data";
+  summary: string;
+  indicators: Array<{ name: string; value: number }>;
+  supporting_risk_ids: string[];
+  data_coverage_note: string;
+}
+
+export interface ProjectHealthResponse {
+  overall_status: "healthy" | "attention_required" | "at_risk" | "insufficient_data";
+  state_criteria: Record<string, string>;
+  dimensions: HealthDimensionItem[];
+  measured_indicators: Array<{ key: string; label: string; value: number }>;
+  supporting_risk_refs: Array<{
+    id: string;
+    risk_key: string;
+    severity: string;
+    category: string;
+    title: string;
+  }>;
+  evidence_refs: RiskEvidenceRef[];
+  last_evaluated_at: string;
+  data_coverage_limitations: string[];
+  recommended_next_action: string;
+}
+
+export interface ProjectRecommendationItem {
+  id: string;
+  organization_id: string;
+  project_id: string;
+  recommendation_key: string;
+  category: string;
+  priority: "critical" | "high" | "medium" | "low";
+  title: string;
+  explanation: string;
+  suggested_action: string;
+  supporting_risk_ids: string[];
+  evidence_refs: RiskEvidenceRef[];
+  affected_entities: RiskEvidenceRef[];
+  evidence_strength: "explicit" | "inferred" | "insufficient";
+  status: "open" | "accepted" | "dismissed" | "completed" | "expired" | "superseded";
+  generation_mode: string;
+  invalidation_condition: string;
+  acted_by_user_id: string | null;
+  acted_at: string | null;
+  expires_at: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface ProjectRecommendationListResponse {
+  total: number;
+  limit: number;
+  offset: number;
+  items: ProjectRecommendationItem[];
+}
+
+export interface ProactiveAlertItem {
+  id: string;
+  organization_id: string;
+  project_id: string;
+  recipient_user_id: string;
+  risk_id: string | null;
+  trigger_type: string;
+  severity: "critical" | "high" | "medium" | "low";
+  status: "new" | "acknowledged" | "dismissed" | "resolved" | "expired";
+  title: string;
+  message: string;
+  evidence_refs: RiskEvidenceRef[];
+  idempotency_key: string;
+  resolution_reason: string | null;
+  acknowledged_at: string | null;
+  resolved_at: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface ProactiveAlertListResponse {
+  total: number;
+  limit: number;
+  offset: number;
+  unread_count: number;
+  items: ProactiveAlertItem[];
+}

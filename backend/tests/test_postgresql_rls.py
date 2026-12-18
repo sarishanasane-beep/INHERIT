@@ -158,7 +158,7 @@ def test_live_postgresql_rls_non_superuser_isolation() -> None:
     current_proc = subprocess.run(
         [sys.executable, "-m", "alembic", "current"], env=env, capture_output=True, text=True, check=True
     )
-    assert current_proc.stdout.strip().splitlines()[-1].strip() == "20261218_0010 (head)"
+    assert current_proc.stdout.strip().splitlines()[-1].strip() == "20261218_0012 (head)"
 
     admin_engine = create_engine(test_postgres_url, pool_pre_ping=True)
     with admin_engine.begin() as conn:

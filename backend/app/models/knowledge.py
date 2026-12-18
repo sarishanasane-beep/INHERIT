@@ -391,3 +391,135 @@ class MemberKnowledgeCard(Base, UUIDPrimaryKeyMixin, TimestampMixin, Organizatio
     last_refreshed_at: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True), nullable=True
     )
+
+
+class ProjectRisk(Base, UUIDPrimaryKeyMixin, TimestampMixin, OrganizationOwnedMixin):
+    """Deterministic, evidence-backed knowledge-continuity risk record."""
+
+    __tablename__ = "project_risks"
+    __table_args__ = (
+        ForeignKeyConstraint(
+            ["organization_id", "project_id"],
+            ["projects.organization_id", "projects.id"],
+            ondelete="CASCADE",
+            name="fk_project_risks_org_project",
+        ),
+        UniqueConstraint(
+            "organization_id",
+            "project_id",
+            "risk_key",
+            name="uq_project_risk_key",
+        ),
+    )
+
+    project_id: Mapped[str] = mapped_column(String(36), nullable=False, index=True)
+    risk_key: Mapped[str] = mapped_column(String(200), nullable=False)
+    risk_category: Mapped[str] = mapped_column(String(48), nullable=False, index=True)
+    risk_type: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
+    severity: Mapped[str] = mapped_column(String(24), nullable=False, index=True)
+    status: Mapped[str] = mapped_column(String(32), default="open", nullable=False, index=True)
+    evidence_strength: Mapped[str] = mapped_column(String(32), default="explicit", nullable=False)
+    title: Mapped[str] = mapped_column(String(300), nullable=False)
+    explanation: Mapped[str] = mapped_column(Text, nullable=False)
+    affected_entity_type: Mapped[str] = mapped_column(String(48), nullable=False)
+    affected_entity_id: Mapped[str] = mapped_column(String(128), nullable=False)
+    affected_entity_label: Mapped[str] = mapped_column(String(300), nullable=False)
+    evidence_refs_json: Mapped[str] = mapped_column(
+        Text, default="[]", server_default="[]", nullable=False
+    )
+    rule_version: Mapped[str] = mapped_column(
+        String(32), default="risk-engine-v1", server_default="risk-engine-v1", nullable=False
+    )
+    first_detected_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    last_evaluated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    resolved_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+
+class ProjectRecommendation(Base, UUIDPrimaryKeyMixin, TimestampMixin, OrganizationOwnedMixin):
+    """Evidence-backed recommendation derived from deterministic project risks."""
+
+    __tablename__ = "project_recommendations"
+    __table_args__ = (
+        ForeignKeyConstraint(
+            ["organization_id", "project_id"],
+            ["projects.organization_id", "projects.id"],
+            ondelete="CASCADE",
+            name="fk_project_recommendations_org_project",
+        ),
+        UniqueConstraint(
+            "organization_id",
+            "project_id",
+            "recommendation_key",
+            name="uq_project_recommendation_key",
+        ),
+    )
+
+    project_id: Mapped[str] = mapped_column(String(36), nullable=False, index=True)
+    recommendation_key: Mapped[str] = mapped_column(String(200), nullable=False)
+    category: Mapped[str] = mapped_column(String(48), nullable=False, index=True)
+    priority: Mapped[str] = mapped_column(String(24), nullable=False, index=True)
+    title: Mapped[str] = mapped_column(String(300), nullable=False)
+    explanation: Mapped[str] = mapped_column(Text, nullable=False)
+    suggested_action: Mapped[str] = mapped_column(Text, nullable=False)
+    supporting_risk_ids_json: Mapped[str] = mapped_column(
+        Text, default="[]", server_default="[]", nullable=False
+    )
+    evidence_refs_json: Mapped[str] = mapped_column(
+        Text, default="[]", server_default="[]", nullable=False
+    )
+    affected_entities_json: Mapped[str] = mapped_column(
+        Text, default="[]", server_default="[]", nullable=False
+    )
+    evidence_strength: Mapped[str] = mapped_column(String(32), default="explicit", nullable=False)
+    status: Mapped[str] = mapped_column(String(32), default="open", nullable=False, index=True)
+    generation_mode: Mapped[str] = mapped_column(
+        String(32), default="deterministic", server_default="deterministic", nullable=False
+    )
+    invalidation_condition: Mapped[str] = mapped_column(
+        String(300), default="underlying_risk_resolved", nullable=False
+    )
+    acted_by_user_id: Mapped[str | None] = mapped_column(
+        String(36), ForeignKey("users.id", ondelete="SET NULL"), nullable=True
+    )
+    acted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+
+class ProactiveAlert(Base, UUIDPrimaryKeyMixin, TimestampMixin, OrganizationOwnedMixin):
+    """Recipient-scoped proactive continuity alert with lifecycle and idempotency."""
+
+    __tablename__ = "proactive_alerts"
+    __table_args__ = (
+        ForeignKeyConstraint(
+            ["organization_id", "project_id"],
+            ["projects.organization_id", "projects.id"],
+            ondelete="CASCADE",
+            name="fk_proactive_alerts_org_project",
+        ),
+        UniqueConstraint(
+            "organization_id",
+            "recipient_user_id",
+            "idempotency_key",
+            name="uq_proactive_alert_idem",
+        ),
+    )
+
+    project_id: Mapped[str] = mapped_column(String(36), nullable=False, index=True)
+    recipient_user_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    risk_id: Mapped[str | None] = mapped_column(
+        String(36), ForeignKey("project_risks.id", ondelete="SET NULL"), nullable=True, index=True
+    )
+    trigger_type: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
+    severity: Mapped[str] = mapped_column(String(24), nullable=False, index=True)
+    status: Mapped[str] = mapped_column(String(32), default="new", nullable=False, index=True)
+    title: Mapped[str] = mapped_column(String(300), nullable=False)
+    message: Mapped[str] = mapped_column(Text, nullable=False)
+    evidence_refs_json: Mapped[str] = mapped_column(
+        Text, default="[]", server_default="[]", nullable=False
+    )
+    idempotency_key: Mapped[str] = mapped_column(String(160), nullable=False)
+    resolution_reason: Mapped[str | None] = mapped_column(String(300), nullable=True)
+    acknowledged_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    resolved_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
