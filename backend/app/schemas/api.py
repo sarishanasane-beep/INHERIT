@@ -415,6 +415,17 @@ class AssistantConversationUpdateRequest(BaseModel):
         return cleaned
 
 
+class AssistantEditMessageRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    question: str = Field(..., min_length=1, max_length=4000)
+    idempotency_key: str | None = Field(default=None, max_length=128)
+
+
+class AssistantRegenerateRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    idempotency_key: str | None = Field(default=None, max_length=128)
+
+
 class CodeComponentCreate(BaseModel):
     model_config = ConfigDict(extra="forbid")
     name: str = Field(..., min_length=1, max_length=200)

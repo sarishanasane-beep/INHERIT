@@ -132,6 +132,8 @@ export function AssistantPanel({ token, baseProjectPath, onError, onNotice, onNa
   const [renamingId, setRenamingId] = useState<string | null>(null);
   const [renameDraft, setRenameDraft] = useState("");
   const [deletingId, setDeletingId] = useState<string | null>(null);
+  const [editingMessageId, setEditingMessageId] = useState<string | null>(null);
+  const [editingMessageDraft, setEditingMessageDraft] = useState("");
   const [copiedMsgId, setCopiedMsgId] = useState<string | null>(null);
 
   const [expandedCitation, setExpandedCitation] = useState<{
@@ -310,6 +312,8 @@ export function AssistantPanel({ token, baseProjectPath, onError, onNotice, onNa
       setLocalError(null);
       setLastFailedQuestion(null);
       setPendingQuestion(null);
+      setEditingMessageId(null);
+      setEditingMessageDraft("");
       setQuestion("");
       setDraftIdemKey(makeIdempotencyKey());
       if (res.conversation_id) {
@@ -338,6 +342,117 @@ export function AssistantPanel({ token, baseProjectPath, onError, onNotice, onNa
       }
       const friendly = sanitizeUserErrorMessage(err.message);
       setLastFailedQuestion(variables.qText);
+      setLocalError(friendly);
+      onError(friendly);
+    },
+  });
+
+  const editResendMut = useMutation({
+    mutationFn: async ({
+      messageId,
+      editedText,
+      idemKey,
+    }: {
+      messageId: string;
+      editedText: string;
+      idemKey: string;
+    }) => {
+      const controller = new AbortController();
+      abortControllerRef.current = controller;
+      return apiRequest<{
+        conversation_id: string;
+        mode?: AssistantMode;
+        message_id: string;
+        answer: string;
+        uncertainty_note: string | null;
+        uncertainty_classification?: string | null;
+        uncertainty_label?: string | null;
+        abstained?: boolean;
+        claims?: AssistantClaimItem[];
+        follow_up_questions?: string[];
+        citations: AssistantCitation[];
+      }>(`${baseProjectPath}/assistant/conversations/${activeConversationId}/messages/${messageId}/edit`, {
+        method: "POST",
+        token,
+        signal: controller.signal,
+        body: JSON.stringify({ question: editedText, idempotency_key: idemKey }),
+      });
+    },
+    onSuccess: (res) => {
+      abortControllerRef.current = null;
+      onError(null);
+      setLocalError(null);
+      setEditingMessageId(null);
+      setEditingMessageDraft("");
+      setLatestReply(res);
+      setExpandedCitation(null);
+      isNearBottomRef.current = true;
+      qc.invalidateQueries({ queryKey: ["assistant-convos", baseProjectPath] });
+      if (activeConversationId) {
+        qc.invalidateQueries({
+          queryKey: ["assistant-messages", baseProjectPath, activeConversationId],
+        });
+      }
+    },
+    onError: (err) => {
+      abortControllerRef.current = null;
+      if (err instanceof DOMException && err.name === "AbortError") {
+        setLocalError("Edit request stopped before a response arrived.");
+        return;
+      }
+      const friendly = sanitizeUserErrorMessage(err.message);
+      setLocalError(friendly);
+      onError(friendly);
+    },
+  });
+
+  const regenerateMut = useMutation({
+    mutationFn: async ({ messageId, idemKey }: { messageId: string; idemKey: string }) => {
+      const controller = new AbortController();
+      abortControllerRef.current = controller;
+      return apiRequest<{
+        conversation_id: string;
+        mode?: AssistantMode;
+        message_id: string;
+        answer: string;
+        uncertainty_note: string | null;
+        uncertainty_classification?: string | null;
+        uncertainty_label?: string | null;
+        abstained?: boolean;
+        claims?: AssistantClaimItem[];
+        follow_up_questions?: string[];
+        citations: AssistantCitation[];
+      }>(
+        `${baseProjectPath}/assistant/conversations/${activeConversationId}/messages/${messageId}/regenerate`,
+        {
+          method: "POST",
+          token,
+          signal: controller.signal,
+          body: JSON.stringify({ idempotency_key: idemKey }),
+        }
+      );
+    },
+    onSuccess: (res) => {
+      abortControllerRef.current = null;
+      onError(null);
+      setLocalError(null);
+      setLatestReply(res);
+      setExpandedCitation(null);
+      isNearBottomRef.current = true;
+      qc.invalidateQueries({ queryKey: ["assistant-convos", baseProjectPath] });
+      if (activeConversationId) {
+        qc.invalidateQueries({
+          queryKey: ["assistant-messages", baseProjectPath, activeConversationId],
+        });
+      }
+    },
+    onError: (err) => {
+      abortControllerRef.current = null;
+      if (err instanceof DOMException && err.name === "AbortError") {
+        setLocalError("Regeneration stopped before a response arrived.");
+        return;
+      }
+      const friendly = sanitizeUserErrorMessage(err.message);
       setLocalError(friendly);
       onError(friendly);
     },
@@ -465,22 +580,29 @@ export function AssistantPanel({ token, baseProjectPath, onError, onNotice, onNa
     }
   }
 
-  function handleRegenerateForMessage(assistantMsgIndex: number) {
-    if (askMut.isPending) return;
-    for (let i = assistantMsgIndex - 1; i >= 0; i--) {
-      if (renderedMessages[i]?.role === "user") {
-        const freshKey = makeIdempotencyKey();
-        setDraftIdemKey(freshKey);
-        submitQuestion(renderedMessages[i].content, freshKey);
-        return;
-      }
-    }
+  const isAnyRequestPending =
+    askMut.isPending || editResendMut.isPending || regenerateMut.isPending;
+
+  function handleRegenerateForMessage(assistantMsgId: string) {
+    if (isAnyRequestPending || !activeConversationId) return;
+    setLocalError(null);
+    regenerateMut.mutate({ messageId: assistantMsgId, idemKey: makeIdempotencyKey() });
   }
 
-  function handleEditAndResend(content: string) {
-    setQuestion(content);
-    setDraftIdemKey(makeIdempotencyKey());
-    composerRef.current?.focus();
+  function handleStartEditMessage(msg: MessageItem) {
+    setEditingMessageId(msg.id);
+    setEditingMessageDraft(msg.content);
+  }
+
+  function handleSubmitEditedMessage(messageId: string) {
+    const trimmed = editingMessageDraft.trim();
+    if (!trimmed || isAnyRequestPending || !activeConversationId) return;
+    setLocalError(null);
+    editResendMut.mutate({
+      messageId,
+      editedText: trimmed,
+      idemKey: makeIdempotencyKey(),
+    });
   }
 
   function renderCitationsBlock(messageId: string, citations: AssistantCitation[]) {
@@ -922,25 +1044,66 @@ export function AssistantPanel({ token, baseProjectPath, onError, onNotice, onNa
 
           {/* Persisted Thread Messages */}
           <div className="mx-auto max-w-3xl space-y-5">
-            {renderedMessages.map((m, idx) => {
+            {renderedMessages.map((m) => {
               const isUser = m.role === "user";
               if (isUser) {
+                const isEditing = editingMessageId === m.id;
                 return (
                   <div key={m.id} className="flex justify-end">
                     <div className="group max-w-[82%] space-y-1">
-                      <div className="rounded-2xl rounded-br-sm bg-slate-900 px-4 py-2.5 text-sm text-white shadow-sm">
-                        <p className="whitespace-pre-wrap leading-relaxed">{m.content}</p>
-                      </div>
-                      <div className="flex items-center justify-end gap-2 px-1 text-[10px] text-slate-400">
-                        <button
-                          type="button"
-                          onClick={() => handleEditAndResend(m.content)}
-                          className="opacity-0 transition hover:text-slate-700 group-hover:opacity-100 focus:opacity-100"
+                      {isEditing ? (
+                        <form
+                          onSubmit={(e) => {
+                            e.preventDefault();
+                            handleSubmitEditedMessage(m.id);
+                          }}
+                          className="space-y-2 rounded-2xl border border-slate-300 bg-white p-3 text-slate-900 shadow-sm"
                         >
-                          Edit &amp; resend
-                        </button>
-                        <span>{formatLocalTimestamp(m.created_at)}</span>
-                      </div>
+                          <textarea
+                            rows={2}
+                            aria-label="Edit user message"
+                            value={editingMessageDraft}
+                            onChange={(e) => setEditingMessageDraft(e.target.value)}
+                            className="w-full min-w-[240px] resize-y rounded-lg border border-slate-300 px-2.5 py-1.5 text-sm focus:border-slate-500 focus:outline-none"
+                          />
+                          <div className="flex items-center justify-end gap-1.5">
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setEditingMessageId(null);
+                                setEditingMessageDraft("");
+                              }}
+                              className="rounded-lg border border-slate-200 px-2.5 py-1 text-xs text-slate-600 hover:bg-slate-50"
+                            >
+                              Cancel
+                            </button>
+                            <button
+                              type="submit"
+                              disabled={!editingMessageDraft.trim() || isAnyRequestPending}
+                              className="rounded-lg bg-slate-900 px-3 py-1 text-xs font-medium text-white hover:bg-slate-800 disabled:opacity-50"
+                            >
+                              {editResendMut.isPending ? "Saving..." : "Save & Resend"}
+                            </button>
+                          </div>
+                        </form>
+                      ) : (
+                        <>
+                          <div className="rounded-2xl rounded-br-sm bg-slate-900 px-4 py-2.5 text-sm text-white shadow-sm">
+                            <p className="whitespace-pre-wrap leading-relaxed">{m.content}</p>
+                          </div>
+                          <div className="flex items-center justify-end gap-2 px-1 text-[10px] text-slate-400">
+                            <button
+                              type="button"
+                              disabled={isAnyRequestPending}
+                              onClick={() => handleStartEditMessage(m)}
+                              className="opacity-0 transition hover:text-slate-700 group-hover:opacity-100 focus:opacity-100 disabled:opacity-40"
+                            >
+                              Edit &amp; resend
+                            </button>
+                            <span>{formatLocalTimestamp(m.created_at)}</span>
+                          </div>
+                        </>
+                      )}
                     </div>
                   </div>
                 );
@@ -983,8 +1146,8 @@ export function AssistantPanel({ token, baseProjectPath, onError, onNotice, onNa
                         </button>
                         <button
                           type="button"
-                          disabled={askMut.isPending}
-                          onClick={() => handleRegenerateForMessage(idx)}
+                          disabled={isAnyRequestPending}
+                          onClick={() => handleRegenerateForMessage(m.id)}
                           className="inline-flex items-center gap-1 rounded border border-slate-200 px-2 py-0.5 text-[11px] text-slate-600 hover:bg-slate-50 disabled:opacity-50"
                         >
                           <RefreshCw className="h-3 w-3" />

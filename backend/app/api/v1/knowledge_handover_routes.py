@@ -43,6 +43,8 @@ from backend.app.repositories.tenant import get_scoped_or_404
 from backend.app.schemas.api import (
     AssistantAskRequest,
     AssistantConversationUpdateRequest,
+    AssistantEditMessageRequest,
+    AssistantRegenerateRequest,
     DerivedInterpretationCreate,
     HandoverAcknowledgeCreate,
     HandoverApprovalCreate,
@@ -682,6 +684,32 @@ def delete_private_assistant_conversation(
     db.flush()
 
 
+def _format_assistant_turn_response(turn, settings: Settings) -> dict:
+    response: dict = {
+        "conversation_id": turn.conversation.id,
+        "visibility": turn.conversation.visibility,
+        "mode": turn.conversation.mode,
+        "message_id": turn.assistant_message.id,
+        "answer": turn.assistant_message.content,
+        "uncertainty_note": turn.assistant_message.uncertainty_note,
+        "uncertainty_classification": turn.uncertainty_classification.value,
+        "uncertainty_label": turn.uncertainty_label,
+        "abstained": turn.abstained,
+        "abstention_reason": turn.abstention_reason,
+        "claims": [c.model_dump() for c in turn.claims],
+        "follow_up_questions": turn.follow_up_questions,
+        "citations": json.loads(turn.assistant_message.citations_json or "[]"),
+        "evidence_count": len(turn.citations) if turn.citations else len(turn.hits),
+        "provider": turn.provider,
+        "model": turn.model,
+        "prompt_version": turn.prompt_version,
+        "idempotent_replay": turn.idempotent_replay,
+    }
+    if settings.inherit_env in {"development", "test"}:
+        response["diagnostics"] = turn.diagnostics.model_dump()
+    return response
+
+
 @router.post("/assistant/ask", status_code=201)
 async def ask_assistant(
     organization_id: str,
@@ -716,30 +744,93 @@ async def ask_assistant(
             mode=payload.mode,
             idempotency_key=clean_idem,
         )
-        response: dict = {
-            "conversation_id": turn.conversation.id,
-            "visibility": turn.conversation.visibility,
-            "mode": turn.conversation.mode,
-            "message_id": turn.assistant_message.id,
-            "answer": turn.assistant_message.content,
-            "uncertainty_note": turn.assistant_message.uncertainty_note,
-            "uncertainty_classification": turn.uncertainty_classification.value,
-            "uncertainty_label": turn.uncertainty_label,
-            "abstained": turn.abstained,
-            "abstention_reason": turn.abstention_reason,
-            "claims": [c.model_dump() for c in turn.claims],
-            "follow_up_questions": turn.follow_up_questions,
-            "citations": json.loads(turn.assistant_message.citations_json or "[]"),
-            "evidence_count": len(turn.citations) if turn.citations else len(turn.hits),
-            "provider": turn.provider,
-            "model": turn.model,
-            "prompt_version": turn.prompt_version,
-            "idempotent_replay": turn.idempotent_replay,
-        }
-        if settings.inherit_env in {"development", "test"}:
-            response["diagnostics"] = turn.diagnostics.model_dump()
+        response = _format_assistant_turn_response(turn, settings)
         if clean_idem:
             # Commit before releasing the idempotency guard so concurrent requests see the persisted turn cleanly.
+            db.commit()
+    return response
+
+
+@router.post("/assistant/conversations/{conversation_id}/messages/{message_id}/edit", status_code=201)
+async def edit_and_resend_assistant_message(
+    organization_id: str,
+    project_id: str,
+    conversation_id: str,
+    message_id: str,
+    payload: AssistantEditMessageRequest,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+    settings: Settings = Depends(get_app_settings),
+) -> dict:
+    require_project_member(
+        db, organization_id, project_id, current_user, allowed_roles=PROJECT_WRITE_ROLES
+    )
+    activate_tenant_context(db, organization_id)
+
+    from backend.app.ai.assistant.orchestrator import (
+        assistant_idempotency_guard,
+        orchestrate_edit_and_resend,
+    )
+
+    provider = build_ai_provider(settings)
+    async with assistant_idempotency_guard(
+        organization_id, project_id, current_user.id, payload.idempotency_key
+    ) as clean_idem:
+        turn = await orchestrate_edit_and_resend(
+            db=db,
+            provider=provider,
+            organization_id=organization_id,
+            project_id=project_id,
+            user_id=current_user.id,
+            conversation_id=conversation_id,
+            message_id=message_id,
+            edited_question=payload.question,
+            idempotency_key=clean_idem,
+        )
+        response = _format_assistant_turn_response(turn, settings)
+        if clean_idem:
+            db.commit()
+    return response
+
+
+@router.post("/assistant/conversations/{conversation_id}/messages/{message_id}/regenerate", status_code=201)
+async def regenerate_assistant_message(
+    organization_id: str,
+    project_id: str,
+    conversation_id: str,
+    message_id: str,
+    payload: AssistantRegenerateRequest | None = None,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+    settings: Settings = Depends(get_app_settings),
+) -> dict:
+    require_project_member(
+        db, organization_id, project_id, current_user, allowed_roles=PROJECT_WRITE_ROLES
+    )
+    activate_tenant_context(db, organization_id)
+
+    from backend.app.ai.assistant.orchestrator import (
+        assistant_idempotency_guard,
+        orchestrate_regenerate_response,
+    )
+
+    idem_key = payload.idempotency_key if payload else None
+    provider = build_ai_provider(settings)
+    async with assistant_idempotency_guard(
+        organization_id, project_id, current_user.id, idem_key
+    ) as clean_idem:
+        turn = await orchestrate_regenerate_response(
+            db=db,
+            provider=provider,
+            organization_id=organization_id,
+            project_id=project_id,
+            user_id=current_user.id,
+            conversation_id=conversation_id,
+            message_id=message_id,
+            idempotency_key=clean_idem,
+        )
+        response = _format_assistant_turn_response(turn, settings)
+        if clean_idem:
             db.commit()
     return response
 

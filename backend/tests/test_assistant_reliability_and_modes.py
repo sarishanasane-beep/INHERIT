@@ -355,3 +355,120 @@ def test_general_ai_mode_multi_turn_no_project_leakage_and_mode_lock(tmp_path):
         )
         assert deleted.status_code == 204
         assert client.get(f"{base}/assistant/conversations", headers=lead_hdr).json() == []
+
+
+def test_edit_and_resend_and_regenerate_history_and_permissions(tmp_path):
+    client, lead_hdr, peer_hdr, org_id, proj_id = _setup_client_and_project(tmp_path)
+    base = f"/api/v1/organizations/{org_id}/projects/{proj_id}"
+
+    # Turn 1
+    t1 = client.post(
+        f"{base}/assistant/ask",
+        json={"question": "Turn 1 question", "mode": "general", "idempotency_key": "t1"},
+        headers=lead_hdr,
+    ).json()
+    convo_id = t1["conversation_id"]
+
+    # Turn 2
+    t2 = client.post(
+        f"{base}/assistant/ask",
+        json={
+            "question": "Turn 2 question",
+            "conversation_id": convo_id,
+            "mode": "general",
+            "idempotency_key": "t2",
+        },
+        headers=lead_hdr,
+    ).json()
+
+    msgs = client.get(f"{base}/conversations/{convo_id}/messages", headers=lead_hdr).json()
+    assert len(msgs) == 4
+    m1_user, m1_asst, m2_user, m2_asst = msgs
+
+    # Peer cannot edit or regenerate Lead's private messages
+    assert (
+        client.post(
+            f"{base}/assistant/conversations/{convo_id}/messages/{m2_user['id']}/edit",
+            json={"question": "Hijack edit"},
+            headers=peer_hdr,
+        ).status_code
+        == 404
+    )
+    assert (
+        client.post(
+            f"{base}/assistant/conversations/{convo_id}/messages/{m2_asst['id']}/regenerate",
+            json={},
+            headers=peer_hdr,
+        ).status_code
+        == 404
+    )
+
+    # Edit latest user message (Turn 2)
+    edit_latest = client.post(
+        f"{base}/assistant/conversations/{convo_id}/messages/{m2_user['id']}/edit",
+        json={"question": "Turn 2 edited", "idempotency_key": "edit-2"},
+        headers=lead_hdr,
+    )
+    assert edit_latest.status_code == 201, edit_latest.text
+    assert "Turn 2 edited" in edit_latest.json()["answer"]
+
+    # Repeated edit request with same idempotency_key replays cleanly
+    edit_replay = client.post(
+        f"{base}/assistant/conversations/{convo_id}/messages/{m2_user['id']}/edit",
+        json={"question": "Turn 2 edited", "idempotency_key": "edit-2"},
+        headers=lead_hdr,
+    )
+    assert edit_replay.status_code == 201
+    assert edit_replay.json()["idempotent_replay"] is True
+
+    # Default message list hides superseded Turn 2, keeps Turn 1 + edited Turn 2 (4 active messages)
+    active_after_latest_edit = client.get(
+        f"{base}/conversations/{convo_id}/messages", headers=lead_hdr
+    ).json()
+    assert len(active_after_latest_edit) == 4
+    assert [m["content"] for m in active_after_latest_edit if m["role"] == "user"] == [
+        "Turn 1 question",
+        "Turn 2 edited",
+    ]
+    # Audit trail preserves all historical messages when include_superseded=true
+    all_audit = client.get(
+        f"{base}/conversations/{convo_id}/messages?include_superseded=true",
+        headers=lead_hdr,
+    ).json()
+    assert len(all_audit) == 6
+
+    # Regenerate latest assistant response
+    latest_asst_id = active_after_latest_edit[-1]["id"]
+    regen = client.post(
+        f"{base}/assistant/conversations/{convo_id}/messages/{latest_asst_id}/regenerate",
+        json={"idempotency_key": "regen-1"},
+        headers=lead_hdr,
+    )
+    assert regen.status_code == 201
+    regen_replay = client.post(
+        f"{base}/assistant/conversations/{convo_id}/messages/{latest_asst_id}/regenerate",
+        json={"idempotency_key": "regen-1"},
+        headers=lead_hdr,
+    )
+    assert regen_replay.status_code == 201
+    assert regen_replay.json()["idempotent_replay"] is True
+
+    active_after_regen = client.get(
+        f"{base}/conversations/{convo_id}/messages", headers=lead_hdr
+    ).json()
+    assert len(active_after_regen) == 4
+    assert active_after_regen[-1]["id"] != latest_asst_id
+
+    # Edit earlier message (Turn 1) -> supersedes Turn 1 AND Turn 2!
+    edit_earlier = client.post(
+        f"{base}/assistant/conversations/{convo_id}/messages/{m1_user['id']}/edit",
+        json={"question": "Turn 1 fresh branch", "idempotency_key": "edit-1"},
+        headers=lead_hdr,
+    )
+    assert edit_earlier.status_code == 201
+    active_after_early_edit = client.get(
+        f"{base}/conversations/{convo_id}/messages", headers=lead_hdr
+    ).json()
+    assert len(active_after_early_edit) == 2
+    assert active_after_early_edit[0]["content"] == "Turn 1 fresh branch"
+    assert "Turn 1 fresh branch" in active_after_early_edit[1]["content"]

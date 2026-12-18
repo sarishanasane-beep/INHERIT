@@ -132,6 +132,62 @@ describe("AssistantPanel Chat UX & Modes", () => {
         conversations = conversations.filter((c) => c.id !== "c-1");
         return mockJson({}, 204);
       }
+      if (url.includes("/messages/m-1/edit") && init?.method === "POST") {
+        const body = JSON.parse(String(init.body));
+        messagesByConvo["c-1"] = [
+          {
+            id: "m-1-edit",
+            conversation_id: "c-1",
+            author_user_id: "u-1",
+            role: "user",
+            content: body.question,
+            citations: [],
+            shared_to_project: false,
+            created_at: new Date().toISOString(),
+          },
+          {
+            id: "m-2-edit",
+            conversation_id: "c-1",
+            author_user_id: null,
+            role: "assistant",
+            content: "Edited answer ready.",
+            citations: [],
+            shared_to_project: false,
+            created_at: new Date().toISOString(),
+          },
+        ];
+        return mockJson({
+          conversation_id: "c-1",
+          mode: "general",
+          message_id: "m-2-edit",
+          answer: "Edited answer ready.",
+          uncertainty_note: null,
+          citations: [],
+        });
+      }
+      if (url.includes("/messages/m-2-edit/regenerate") && init?.method === "POST") {
+        messagesByConvo["c-1"] = [
+          messagesByConvo["c-1"][0],
+          {
+            id: "m-2-regen",
+            conversation_id: "c-1",
+            author_user_id: null,
+            role: "assistant",
+            content: "Regenerated answer ready.",
+            citations: [],
+            shared_to_project: false,
+            created_at: new Date().toISOString(),
+          },
+        ];
+        return mockJson({
+          conversation_id: "c-1",
+          mode: "general",
+          message_id: "m-2-regen",
+          answer: "Regenerated answer ready.",
+          uncertainty_note: null,
+          citations: [],
+        });
+      }
       return mockJson({});
     });
     vi.stubGlobal("fetch", fetchMock);
@@ -174,6 +230,16 @@ describe("AssistantPanel Chat UX & Modes", () => {
     expect(userBubble).toHaveClass("justify-end");
     const assistantBubble = screen.getByText("Example").closest(".flex");
     expect(assistantBubble).toHaveClass("justify-start");
+
+    // Edit & resend user message, then regenerate assistant response
+    fireEvent.click(screen.getByRole("button", { name: /edit & resend/i }));
+    const editBox = screen.getByLabelText("Edit user message");
+    fireEvent.change(editBox, { target: { value: "Show me an async Python function" } });
+    fireEvent.click(screen.getByRole("button", { name: /save & resend/i }));
+    expect(await screen.findByText("Edited answer ready.")).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: /regenerate/i }));
+    expect(await screen.findByText("Regenerated answer ready.")).toBeInTheDocument();
 
     // Rename conversation
     fireEvent.click(screen.getByRole("button", { name: /rename existing general chat/i }));

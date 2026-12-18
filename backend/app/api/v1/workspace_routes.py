@@ -549,6 +549,7 @@ def list_messages(
     organization_id: str,
     project_id: str,
     conversation_id: str,
+    include_superseded: bool = False,
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ) -> list[MessageOut]:
@@ -577,6 +578,8 @@ def list_messages(
     result_msgs: list[MessageOut] = []
     for m in msgs:
         meta = parse_message_assistant_metadata(m)
+        if not include_superseded and meta.get("superseded") is True:
+            continue
         result_msgs.append(
             MessageOut(
                 id=m.id,
