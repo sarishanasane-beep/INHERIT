@@ -145,15 +145,15 @@ def test_bharatcode_dev_provider_contract_and_failure_guards(monkeypatch) -> Non
     """Verify BharatCode dev adapter stays gated off in staging/prod and fails safely on HTTP/JSON errors."""
     # Disabled in staging/production or without ALLOW_DEV_AI_PROVIDER
     with pytest.raises(AIProviderNotConfiguredError):
-        BharatCodeDevProvider(Settings(inherit_env="staging", allow_dev_ai_provider=True))
+        BharatCodeDevProvider(Settings(_env_file=None, inherit_env="staging", allow_dev_ai_provider=True))
     with pytest.raises(AIProviderNotConfiguredError):
-        BharatCodeDevProvider(Settings(inherit_env="development", allow_dev_ai_provider=False))
+        BharatCodeDevProvider(Settings(_env_file=None, inherit_env="development", allow_dev_ai_provider=False))
     with pytest.raises(AIProviderNotConfiguredError):
-        BharatCodeDevProvider(Settings(inherit_env="development", allow_dev_ai_provider=True))
+        BharatCodeDevProvider(Settings(_env_file=None, inherit_env="development", allow_dev_ai_provider=True))
 
     # Staging factory never silently selects MockAIProvider unless explicit opt-in
     with pytest.raises(RuntimeError, match="MockAIProvider cannot silently run in staging"):
-        build_ai_provider(Settings(inherit_env="staging", ai_provider_mode="mock"))
+        build_ai_provider(Settings(_env_file=None, inherit_env="staging", ai_provider_mode="mock"))
 
     cfg = Settings(
         inherit_env="test",
@@ -205,3 +205,63 @@ def test_bharatcode_dev_provider_contract_and_failure_guards(monkeypatch) -> Non
                 ExtractedClaim,
             )
         )
+
+    # HTTP 403 captures x-request-id
+    monkeypatch.setattr(
+        httpx,
+        "AsyncClient",
+        lambda **_kw: _MockAsyncClient(
+            lambda: httpx.Response(403, headers={"x-request-id": "req-403-xyz"}, json={"error": "forbidden"})
+        ),
+    )
+    with pytest.raises(AIProviderError, match="request_id=req-403-xyz"):
+        asyncio.run(provider.generate(AIRequest(system_prompt="sys", user_prompt="usr")))
+
+    # HTTP 410 retired_model handled explicitly with x-request-id
+    monkeypatch.setattr(
+        httpx,
+        "AsyncClient",
+        lambda **_kw: _MockAsyncClient(
+            lambda: httpx.Response(410, headers={"x-request-id": "req-410-abc"}, json={"error": "retired_model"})
+        ),
+    )
+    with pytest.raises(AIProviderError, match=r"410 retired_model.*req-410-abc"):
+        asyncio.run(provider.generate(AIRequest(system_prompt="sys", user_prompt="usr")))
+
+    # Missing usage preserves None token counts and partial output on finish_reason="length"
+    monkeypatch.setattr(
+        httpx,
+        "AsyncClient",
+        lambda **_kw: _MockAsyncClient(
+            lambda: httpx.Response(
+                200,
+                json={"choices": [{"message": {"content": '{"partial": '}, "finish_reason": "length"}]},
+            )
+        ),
+    )
+    partial_resp = asyncio.run(provider.generate(AIRequest(system_prompt="sys", user_prompt="usr")))
+    assert partial_resp.content == '{"partial": '
+    assert partial_resp.finish_reason == "length"
+    assert partial_resp.input_tokens is None
+    assert partial_resp.output_tokens is None
+
+    # generate_structured must NOT retry when finish_reason == "length"
+    calls = 0
+
+    def _length_once():
+        nonlocal calls
+        calls += 1
+        return httpx.Response(
+            200,
+            json={"choices": [{"message": {"content": '{"partial": '}, "finish_reason": "length"}]},
+        )
+
+    monkeypatch.setattr(httpx, "AsyncClient", lambda **_kw: _MockAsyncClient(_length_once))
+    with pytest.raises(AIProviderError, match="output budget exhausted"):
+        asyncio.run(
+            provider.generate_structured(
+                AIRequest(system_prompt="sys", user_prompt="usr"),
+                ExtractedClaim,
+            )
+        )
+    assert calls == 1
