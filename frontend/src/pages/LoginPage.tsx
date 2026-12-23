@@ -1,6 +1,7 @@
 import { useState, type FormEvent } from "react";
 import { z } from "zod";
 import { ShieldCheck } from "lucide-react";
+import { ThemeToggle } from "../components/ThemeToggle";
 import { useAuth } from "../features/auth/AuthContext";
 
 const loginSchema = z.object({
@@ -45,10 +46,13 @@ export function LoginPage() {
   }
 
   return (
-    <main className="flex min-h-screen items-center justify-center bg-slate-50 px-4">
-      <div className="w-full max-w-md rounded-xl border border-slate-200 bg-white p-8 shadow-sm">
+    <main className="inherit-auth-backdrop relative flex min-h-screen items-center justify-center px-4 py-10">
+      <div className="absolute right-5 top-5">
+        <ThemeToggle />
+      </div>
+      <div className="w-full max-w-md rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-8 shadow-sm">
         <div className="mb-6 flex items-center gap-3">
-          <div className="flex h-10 w-10 items-center justify-center rounded-lg bg-slate-900 text-white">
+          <div className="flex h-10 w-10 items-center justify-center rounded-xl bg-indigo-500 text-white shadow-sm">
             <ShieldCheck className="h-5 w-5" />
           </div>
           <div>

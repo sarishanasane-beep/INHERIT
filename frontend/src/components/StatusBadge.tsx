@@ -80,7 +80,7 @@ export function StatusBadge({ value, kind }: StatusBadgeProps) {
   const prefix = kind === "origin" ? "origin: " : kind === "disposition" ? "disposition: " : "";
   return (
     <span
-      className={`inline-flex items-center rounded border px-2 py-0.5 text-xs font-medium ${classes}`}
+      className={`inline-flex items-center whitespace-nowrap rounded-full border px-2 py-0.5 text-[11px] font-medium tracking-tight ${classes}`}
     >
       {prefix}
       {value.replaceAll("_", " ")}

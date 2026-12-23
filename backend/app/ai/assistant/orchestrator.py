@@ -37,6 +37,8 @@ from backend.app.ai.prompts.templates import (
 )
 from backend.app.ai.providers.base import AIProvider, AIProviderError, AIRequest
 from backend.app.ai.retrieval.keyword_search import RetrievalHit
+import logging
+
 from backend.app.core.errors import AppError, NotFoundError, ValidationDomainError
 from backend.app.core.metrics import metrics_registry
 from backend.app.db.base import utc_now
@@ -44,6 +46,63 @@ from backend.app.models.collaboration import Conversation, Message
 from backend.app.models.operations import AIUsageRecord
 from backend.app.models.tenancy import Organization
 from backend.app.repositories.tenant import get_scoped_or_404
+
+logger = logging.getLogger("inherit.assistant")
+
+
+def _handle_provider_failure(
+    db: Session,
+    *,
+    exc: AIProviderError,
+    organization_id: str,
+    project_id: str,
+    user_id: str,
+    conversation_id: str,
+    provider_name: str,
+    model_name: str,
+    prompt_version: str,
+    operation_type: str,
+    mode: str,
+    latency_ms: float,
+    default_user_message: str,
+) -> AppError:
+    """Record failed usage, emit sanitized provider diagnostics, and return a safe AppError."""
+    record_assistant_usage(
+        db,
+        organization_id=organization_id,
+        project_id=project_id,
+        user_id=user_id,
+        conversation_id=conversation_id,
+        provider=provider_name,
+        model=model_name,
+        prompt_version=prompt_version,
+        operation_type=operation_type,
+        input_tokens=0,
+        output_tokens=0,
+        latency_ms=latency_ms,
+        status="failed",
+        error_category=exc.error_category,
+    )
+    logger.warning(
+        "ai_provider_failed",
+        extra={
+            "organization_id": organization_id,
+            "project_id": project_id,
+            "conversation_id": conversation_id,
+            "mode": mode,
+            "provider": provider_name,
+            "model": model_name,
+            "error_category": exc.error_category,
+            "upstream_status_code": exc.status_code,
+            "upstream_error_code": exc.upstream_error_code,
+            "upstream_request_id": exc.request_id,
+        },
+    )
+    return AppError(
+        "ai_unavailable",
+        exc.user_message or default_user_message,
+        status_code=503,
+    )
 
 
 @dataclass
@@ -406,26 +465,20 @@ async def orchestrate_project_assistant(
         try:
             gen_resp = await provider.generate(req)
         except AIProviderError as exc:
-            record_assistant_usage(
+            raise _handle_provider_failure(
                 db,
+                exc=exc,
                 organization_id=organization_id,
                 project_id=project_id,
                 user_id=user_id,
                 conversation_id=convo.id,
-                provider=provider_name,
-                model=model_name,
+                provider_name=provider_name,
+                model_name=model_name,
                 prompt_version=used_prompt_version,
                 operation_type=used_operation_type,
-                input_tokens=0,
-                output_tokens=0,
+                mode="general",
                 latency_ms=(time.perf_counter() - start) * 1000.0,
-                status="failed",
-                error_category=type(exc).__name__,
-            )
-            raise AppError(
-                "ai_unavailable",
-                "AI assistant could not generate a response right now. Please try again.",
-                status_code=503,
+                default_user_message="AI assistant could not generate a response right now. Please try again.",
             ) from exc
 
         latency_ms = gen_resp.latency_ms if gen_resp.latency_ms is not None else (time.perf_counter() - start) * 1000.0
@@ -518,23 +571,21 @@ async def orchestrate_project_assistant(
             try:
                 raw_answer = await provider.generate_structured(req, AssistantStructuredAnswer)
             except AIProviderError as exc:
-                record_assistant_usage(
+                raise _handle_provider_failure(
                     db,
+                    exc=exc,
                     organization_id=organization_id,
                     project_id=project_id,
                     user_id=user_id,
                     conversation_id=convo.id,
-                    provider=provider_name,
-                    model=model_name,
+                    provider_name=provider_name,
+                    model_name=model_name,
                     prompt_version=ASSISTANT_PROMPT_VERSION,
                     operation_type="assistant_query",
-                    input_tokens=0,
-                    output_tokens=0,
+                    mode="project_intelligence",
                     latency_ms=(time.perf_counter() - start) * 1000.0,
-                    status="failed",
-                    error_category=type(exc).__name__,
-                )
-                raise AppError("ai_unavailable", "AI assistant could not generate a validated response.", status_code=503) from exc
+                    default_user_message="AI assistant could not generate a validated response.",
+                ) from exc
 
             latency_ms = (time.perf_counter() - start) * 1000.0
             validated, citations, rejected_ids = validate_assistant_answer(
@@ -723,26 +774,20 @@ async def _generate_turn_artifacts(
         try:
             gen_resp = await provider.generate(req)
         except AIProviderError as exc:
-            record_assistant_usage(
+            raise _handle_provider_failure(
                 db,
+                exc=exc,
                 organization_id=organization_id,
                 project_id=project_id,
                 user_id=user_id,
                 conversation_id=convo.id,
-                provider=provider_name,
-                model=model_name,
+                provider_name=provider_name,
+                model_name=model_name,
                 prompt_version=used_prompt_version,
                 operation_type=used_operation_type,
-                input_tokens=0,
-                output_tokens=0,
+                mode="general",
                 latency_ms=(time.perf_counter() - start) * 1000.0,
-                status="failed",
-                error_category=type(exc).__name__,
-            )
-            raise AppError(
-                "ai_unavailable",
-                "AI assistant could not generate a response right now. Please try again.",
-                status_code=503,
+                default_user_message="AI assistant could not generate a response right now. Please try again.",
             ) from exc
 
         latency_ms = gen_resp.latency_ms if gen_resp.latency_ms is not None else (time.perf_counter() - start) * 1000.0
@@ -832,23 +877,21 @@ async def _generate_turn_artifacts(
             try:
                 raw_answer = await provider.generate_structured(req, AssistantStructuredAnswer)
             except AIProviderError as exc:
-                record_assistant_usage(
+                raise _handle_provider_failure(
                     db,
+                    exc=exc,
                     organization_id=organization_id,
                     project_id=project_id,
                     user_id=user_id,
                     conversation_id=convo.id,
-                    provider=provider_name,
-                    model=model_name,
+                    provider_name=provider_name,
+                    model_name=model_name,
                     prompt_version=ASSISTANT_PROMPT_VERSION,
                     operation_type="assistant_query",
-                    input_tokens=0,
-                    output_tokens=0,
+                    mode="project_intelligence",
                     latency_ms=(time.perf_counter() - start) * 1000.0,
-                    status="failed",
-                    error_category=type(exc).__name__,
-                )
-                raise AppError("ai_unavailable", "AI assistant could not generate a validated response.", status_code=503) from exc
+                    default_user_message="AI assistant could not generate a validated response.",
+                ) from exc
 
             latency_ms = (time.perf_counter() - start) * 1000.0
             validated, citations, rejected_ids = validate_assistant_answer(

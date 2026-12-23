@@ -16,9 +16,22 @@ from backend.app.ai.assistant.schemas import (
 from backend.app.ai.retrieval.keyword_search import collect_project_evidence_candidates
 
 DEFAULT_MAX_EVIDENCE_ITEMS = 8
-DEFAULT_MAX_CONTEXT_CHARS = 6000
+DEFAULT_MAX_CONTEXT_CHARS = 9600
+DEFAULT_MAX_EXCERPT_CHARS = 1400
 DEFAULT_MAX_HISTORY_TURNS = 6
 DEFAULT_MAX_HISTORY_CHARS = 1600
+
+
+def _bounded_excerpt(text: str, max_chars: int = DEFAULT_MAX_EXCERPT_CHARS) -> str:
+    """Keep full chunks whenever possible; if truncation is unavoidable, preserve start and end."""
+    cleaned = _strip_prompt_injection_lines(text)
+    if len(cleaned) <= max_chars:
+        return cleaned
+    marker = "\n[... excerpt truncated ...]\n"
+    usable = max(120, max_chars - len(marker))
+    head_len = usable // 2
+    tail_len = usable - head_len
+    return f"{cleaned[:head_len].rstrip()}{marker}{cleaned[-tail_len:].lstrip()}"
 
 _INJECTION_LINE_RE = re.compile(
     r"^\s*(?:ignore\s+(?:all\s+)?previous\s+instructions|system\s+override|assistant:|<\s*/?\s*system)",
@@ -59,6 +72,7 @@ def build_evidence_pack(
         include_superseded=active_plan.include_superseded,
         include_private_user_ai=False,
         limit=active_plan.max_candidates,
+        raw_query=active_plan.raw_query,
     )
 
     excluded_notes: list[ExcludedEvidenceNote] = []
@@ -133,7 +147,7 @@ def build_evidence_pack(
             seen_chunk_keys.add(ch_key)
 
         raw_excerpt = (hit.full_excerpt or hit.snippet or hit.title).strip()
-        excerpt = _strip_prompt_injection_lines(raw_excerpt)[:900]
+        excerpt = _bounded_excerpt(raw_excerpt, DEFAULT_MAX_EXCERPT_CHARS)
 
         if len(items) >= max_items or (total_chars + len(excerpt) > max_context_chars and items):
             excluded_notes.append(

@@ -73,6 +73,9 @@ class PublicCommitSummary(BaseModel):
     additions: int = 0
     deletions: int = 0
     files: list[PublicChangedFileSummary] = Field(default_factory=list)
+    detail_complete: bool = False
+    bounded_complete: bool = False
+    total_files_available: int = 0
 
 
 class PublicPullRequestSummary(BaseModel):
@@ -416,6 +419,8 @@ class PublicGitHubClient:
         etag_commits: str | None = None,
         etag_pulls: str | None = None,
         cursor_sha: str | None = None,
+        known_commit_shas: set[str] | None = None,
+        pending_commit_shas: list[str] | None = None,
     ) -> PublicRepoSyncPayload:
         """Synchronize bounded commits, changed files, diffs, and PRs with ETag/cursor support."""
         normalized_url, owner, repo = parse_github_owner_repo(raw_url)
@@ -432,20 +437,27 @@ class PublicGitHubClient:
         total_bytes = 0
         partial = False
         warnings: list[str] = []
+        seen_warnings: set[str] = set()
+        known_shas = known_commit_shas or set()
+
+        def _warn_once(msg: str) -> None:
+            if msg not in seen_warnings:
+                seen_warnings.add(msg)
+                warnings.append(msg)
 
         def _budget_ok() -> bool:
             nonlocal partial
             if api_requests >= max_requests:
                 partial = True
-                warnings.append("Reached configured API request cap for single sync.")
+                _warn_once("Reached configured API request cap for single sync.")
                 return False
             if total_bytes >= max_bytes:
                 partial = True
-                warnings.append("Reached configured byte budget cap for single sync.")
+                _warn_once("Reached configured byte budget cap for single sync.")
                 return False
             if (time.monotonic() - started) >= max_duration:
                 partial = True
-                warnings.append("Reached configured duration limit for single sync.")
+                _warn_once("Reached configured duration limit for single sync.")
                 return False
             return True
 
@@ -462,7 +474,8 @@ class PublicGitHubClient:
             if repo_json.get("private", False):
                 raise AppError("private_repo_unsupported", "Private repositories are not supported in the MVP.", 403)
             lic = repo_json.get("license") or {}
-            target_branch = branch or str(repo_json.get("default_branch", "main"))
+            actual_default_branch = str(repo_json.get("default_branch", "main"))
+            target_branch = branch or actual_default_branch
             repo_meta = PublicRepoMetadata(
                 repo_url=normalized_url,
                 owner=owner,
@@ -490,11 +503,24 @@ class PublicGitHubClient:
             seen_cursor = False
 
             while commits_url and len(raw_commit_heads) < max_commits and _budget_ok():
-                c_resp, b_c = self._safe_request(
-                    client,
-                    commits_url,
-                    etag=etag_commits if len(raw_commit_heads) == 0 else None,
-                )
+                try:
+                    c_resp, b_c = self._safe_request(
+                        client,
+                        commits_url,
+                        etag=etag_commits if len(raw_commit_heads) == 0 else None,
+                    )
+                except AppError as exc:
+                    if exc.code == "repo_not_found" and len(raw_commit_heads) == 0:
+                        raise AppError(
+                            "branch_not_found",
+                            (
+                                f"Branch '{target_branch}' was not found on public repository "
+                                f"'{repo_meta.full_name}'. Repository default branch is "
+                                f"'{actual_default_branch}'."
+                            ),
+                            404,
+                        ) from exc
+                    raise
                 api_requests += 1
                 total_bytes += b_c
                 if c_resp.status_code == 304:
@@ -533,12 +559,24 @@ class PublicGitHubClient:
                 files_norm: list[PublicChangedFileSummary] = []
                 add_cnt = 0
                 del_cnt = 0
+                detail_complete = False
+                bounded_complete = False
+                total_files_available = 0
 
                 if isinstance(head.get("files"), list):
-                    files_norm = self._normalize_files(head["files"], max_files=max_files, max_diff_bytes=max_diff)
+                    raw_head_files = head["files"]
+                    total_files_available = len(raw_head_files)
+                    files_norm = self._normalize_files(raw_head_files, max_files=max_files, max_diff_bytes=max_diff)
+                    bounded_complete = total_files_available <= max_files and len(files_norm) == total_files_available
+                    detail_complete = bounded_complete and not any(f.diff_truncated for f in files_norm)
                     stats = head.get("stats") if isinstance(head.get("stats"), dict) else {}
                     add_cnt = int(stats.get("additions") or sum(f.additions for f in files_norm))
                     del_cnt = int(stats.get("deletions") or sum(f.deletions for f in files_norm))
+                elif sha in known_shas:
+                    # Skip re-fetching commit detail JSON explicitly marked complete or intentionally bounded in this project.
+                    files_norm = []
+                    detail_complete = True
+                    bounded_complete = True
                 elif _budget_ok():
                     try:
                         det_resp, b_det = self._safe_request(
@@ -549,17 +587,25 @@ class PublicGitHubClient:
                         det_json = det_resp.json()
                         if not isinstance(det_json, dict):
                             det_json = {}
+                        raw_det_files = det_json.get("files") if isinstance(det_json.get("files"), list) else []
+                        total_files_available = len(raw_det_files)
                         files_norm = self._normalize_files(
-                            det_json.get("files") if isinstance(det_json.get("files"), list) else [],
+                            raw_det_files,
                             max_files=max_files,
                             max_diff_bytes=max_diff,
                         )
+                        bounded_complete = (
+                            total_files_available <= max_files and len(files_norm) == total_files_available
+                        )
+                        detail_complete = bounded_complete and not any(f.diff_truncated for f in files_norm)
                         stats = det_json.get("stats") if isinstance(det_json.get("stats"), dict) else {}
                         add_cnt = int(stats.get("additions") or sum(f.additions for f in files_norm))
                         del_cnt = int(stats.get("deletions") or sum(f.deletions for f in files_norm))
                     except AppError as exc:
                         partial = True
-                        warnings.append(f"Partial commit detail skip for {sha[:7]}: {exc.code}")
+                        detail_complete = False
+                        bounded_complete = False
+                        _warn_once(f"Partial commit detail skip for {sha[:7]}: {exc.code}")
 
                 commits_list.append(
                     PublicCommitSummary(
@@ -574,8 +620,76 @@ class PublicGitHubClient:
                         additions=max(0, add_cnt),
                         deletions=max(0, del_cnt),
                         files=files_norm,
+                        detail_complete=detail_complete,
+                        bounded_complete=bounded_complete,
+                        total_files_available=total_files_available,
                     )
                 )
+
+            # 2b. Recover pending incomplete commits even when commit-list returned 304 Not Modified
+            seen_head_shas = {
+                str(h.get("sha") or "").strip()[:40]
+                for h in raw_commit_heads
+                if isinstance(h, dict) and h.get("sha")
+            }
+            for raw_pending_sha in (pending_commit_shas or []):
+                p_sha = str(raw_pending_sha or "").strip()[:40]
+                if not p_sha or p_sha in seen_head_shas or p_sha in known_shas:
+                    continue
+                if not _budget_ok():
+                    partial = True
+                    break
+                try:
+                    det_resp, b_det = self._safe_request(
+                        client, f"{self.api_base}/repos/{owner}/{repo}/commits/{p_sha}"
+                    )
+                    api_requests += 1
+                    total_bytes += b_det
+                    det_json = det_resp.json()
+                    if not isinstance(det_json, dict):
+                        det_json = {}
+                    raw_det_files = det_json.get("files") if isinstance(det_json.get("files"), list) else []
+                    total_files_available = len(raw_det_files)
+                    files_norm = self._normalize_files(
+                        raw_det_files,
+                        max_files=max_files,
+                        max_diff_bytes=max_diff,
+                    )
+                    p_bounded_complete = (
+                        total_files_available <= max_files and len(files_norm) == total_files_available
+                    )
+                    detail_complete = p_bounded_complete and not any(f.diff_truncated for f in files_norm)
+                    commit_obj = det_json.get("commit") if isinstance(det_json.get("commit"), dict) else {}
+                    author_obj = commit_obj.get("author") if isinstance(commit_obj.get("author"), dict) else {}
+                    committer_obj = commit_obj.get("committer") if isinstance(commit_obj.get("committer"), dict) else {}
+                    gh_author = det_json.get("author") if isinstance(det_json.get("author"), dict) else {}
+                    full_msg = str(commit_obj.get("message") or "")[:8000]
+                    title_line = (full_msg.splitlines()[0] if full_msg else p_sha)[:300]
+                    stats = det_json.get("stats") if isinstance(det_json.get("stats"), dict) else {}
+                    add_cnt = int(stats.get("additions") or sum(f.additions for f in files_norm))
+                    del_cnt = int(stats.get("deletions") or sum(f.deletions for f in files_norm))
+                    commits_list.append(
+                        PublicCommitSummary(
+                            sha=p_sha,
+                            title=title_line,
+                            message=full_msg,
+                            author_name=str(author_obj.get("name") or "")[:160],
+                            author_login=(str(gh_author.get("login"))[:120] if gh_author.get("login") else None),
+                            committer_name=str(committer_obj.get("name") or "")[:160],
+                            committed_at=(str(author_obj.get("date") or committer_obj.get("date") or "") or None),
+                            html_url=str(det_json.get("html_url") or f"{normalized_url}/commit/{p_sha}")[:500],
+                            additions=max(0, add_cnt),
+                            deletions=max(0, del_cnt),
+                            files=files_norm,
+                            detail_complete=detail_complete,
+                            bounded_complete=p_bounded_complete,
+                            total_files_available=total_files_available,
+                        )
+                    )
+                    seen_head_shas.add(p_sha)
+                except AppError as exc:
+                    partial = True
+                    _warn_once(f"Partial commit detail skip for {p_sha[:7]}: {exc.code}")
 
             # 3. Paginated pull requests with optional ETag
             prs_list: list[PublicPullRequestSummary] = []

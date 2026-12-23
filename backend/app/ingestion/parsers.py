@@ -28,6 +28,9 @@ from typing import Literal
 
 from defusedxml import ElementTree as DefusedET
 from docx import Document as DocxDocument
+from docx.oxml.ns import qn
+from docx.table import Table as DocxTable
+from docx.text.paragraph import Paragraph as DocxParagraph
 from pypdf import PdfReader
 
 PARSER_VERSION = "1.0.0"
@@ -234,6 +237,28 @@ def parse_pdf_bytes(
     )
 
 
+_NUMBERED_HEADING_RE = re.compile(r"^\d{1,3}(?:\.\d{1,2}){0,2}\.?\s+([A-Z][A-Za-z0-9 &/,()\-—–:]{2,90})$")
+
+
+def _is_numbered_section_heading(text: str) -> bool:
+    """Detect standalone numbered headings like '25. AI FEASIBILITY SPIKE' without matching list sentences."""
+    if len(text) > 100 or text.endswith((".", ";", ",")):
+        return False
+    m = _NUMBERED_HEADING_RE.match(text)
+    if not m:
+        return False
+    title_part = m.group(1).strip()
+    words = [w for w in title_part.split() if any(c.isalpha() for c in w)]
+    if not words:
+        return False
+    # Accept ALL CAPS headings or short Title Case headings
+    if title_part.isupper():
+        return True
+    if len(words) <= 6 and sum(1 for w in words if w[0].isupper()) >= max(1, len(words) - 1):
+        return True
+    return False
+
+
 def parse_docx_bytes(
     data: bytes,
     *,
@@ -321,9 +346,11 @@ def parse_docx_bytes(
         current_section: str | None = None
         current_lines: list[str] = []
         total_chars = 0
+        table_idx = 0
         warnings: list[str] = []
 
-        for para in doc.paragraphs:
+        # Walk body children in true XML document order so tables stay attached to their owning section.
+        for child in doc.element.body.iterchildren():
             if time.monotonic() > deadline:
                 return _result(
                     "docx_python_docx",
@@ -331,40 +358,52 @@ def parse_docx_bytes(
                     [],
                     error_message="DOCX parsing exceeded bounded time limit.",
                 )
-            text = normalize_text(para.text or "")
-            if not text:
-                continue
-            style_name = (para.style.name or "") if para.style is not None else ""
-            if style_name.lower().startswith("heading"):
-                if current_lines:
-                    buckets.append((current_section, current_lines))
-                    current_lines = []
-                current_section = text[:300]
-                current_lines.append(f"[Section: {current_section}]")
-            else:
-                current_lines.append(text)
-            total_chars += len(text)
-            if total_chars >= max_chars:
-                warnings.append(f"DOCX extracted text truncated at {max_chars} characters.")
-                break
-
-        if total_chars < max_chars:
-            for t_idx, table in enumerate(doc.tables, start=1):
-                if time.monotonic() > deadline:
-                    return _result(
-                        "docx_python_docx",
-                        "failed",
-                        [],
-                        error_message="DOCX table parsing exceeded time limit.",
-                    )
+            if child.tag == qn("w:p"):
+                para = DocxParagraph(child, doc)
+                text = normalize_text(para.text or "")
+                if not text:
+                    continue
+                style_name = (para.style.name or "") if para.style is not None else ""
+                if style_name.lower().startswith("heading") or _is_numbered_section_heading(text):
+                    if current_lines:
+                        buckets.append((current_section, current_lines))
+                        current_lines = []
+                    current_section = text[:300]
+                    current_lines.append(f"[Section: {current_section}]")
+                else:
+                    current_lines.append(text)
+                total_chars += len(text)
+                if total_chars >= max_chars:
+                    warnings.append(f"DOCX extracted text truncated at {max_chars} characters.")
+                    break
+            elif child.tag == qn("w:tbl"):
+                table_idx += 1
+                table = DocxTable(child, doc)
                 table_lines: list[str] = []
+                header_cells: list[str] = []
                 for r_idx, row in enumerate(table.rows, start=1):
                     cells = [normalize_text(cell.text).replace("\n", " ") for cell in row.cells]
-                    if any(cells):
-                        table_lines.append(f"Table {t_idx} Row {r_idx}: " + " | ".join(cells))
+                    if not any(cells):
+                        continue
+                    if r_idx == 1 and not header_cells:
+                        header_cells = cells
+                        table_lines.append(f"Table {table_idx} Header: " + " | ".join(cells))
+                    elif header_cells and len(cells) == len(header_cells):
+                        pairs = [
+                            f"{hdr}={val}" if hdr else val
+                            for hdr, val in zip(header_cells, cells, strict=False)
+                        ]
+                        table_lines.append(f"Table {table_idx} Row {r_idx}: " + " | ".join(pairs))
+                    else:
+                        table_lines.append(f"Table {table_idx} Row {r_idx}: " + " | ".join(cells))
                 if table_lines:
-                    section_label = current_section or f"Table {t_idx}"
-                    buckets.append((section_label, table_lines))
+                    if current_section is not None:
+                        current_lines.extend(table_lines)
+                    else:
+                        if current_lines:
+                            buckets.append((None, current_lines))
+                            current_lines = []
+                        buckets.append((f"Table {table_idx}", table_lines))
                     total_chars += sum(len(line) for line in table_lines)
                     if total_chars >= max_chars:
                         warnings.append(f"DOCX extracted text truncated at {max_chars} characters.")

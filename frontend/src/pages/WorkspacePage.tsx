@@ -3,22 +3,30 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   Activity,
   AlertTriangle,
+  Bell,
   BookOpen,
   CheckSquare,
+  ChevronRight,
   FileText,
   GitBranch,
   GitCommit,
   HelpCircle,
   Layers,
   LogOut,
+  Menu,
   MessageSquare,
+  PanelLeftClose,
+  PanelLeftOpen,
   Plus,
   RefreshCw,
   ShieldAlert,
+  ShieldCheck,
   UserCheck,
   Users,
+  X,
 } from "lucide-react";
 import { StatusBadge } from "../components/StatusBadge";
+import { ThemeToggle } from "../components/ThemeToggle";
 import { useAuth } from "../features/auth/AuthContext";
 import { AssistantPanel } from "../features/workspace/AssistantPanel";
 import { DocumentsPanel } from "../features/workspace/DocumentsPanel";
@@ -122,6 +130,8 @@ export function WorkspacePage() {
   const [prefillHandoverUserId, setPrefillHandoverUserId] = useState<string>("");
   const [actionError, setActionError] = useState<string | null>(null);
   const [actionNotice, setActionNotice] = useState<string | null>(null);
+  const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
+  const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
 
   const orgsQuery = useQuery({
     queryKey: ["orgs"],
@@ -228,27 +238,80 @@ export function WorkspacePage() {
     }
   }, [isIncomingOnly, activeProjectId]);
 
+  const activeTabMeta = TAB_GROUPS.flatMap((g) => g.items).find((t) => t.id === activeTab);
+
   return (
-    <div className="flex min-h-screen flex-col bg-slate-50 md:flex-row">
-      <aside className="w-full border-b border-slate-200 bg-white p-4 md:w-72 md:border-b-0 md:border-r">
-        <div className="mb-5 flex items-center justify-between">
-          <div>
-            <h1 className="text-lg font-semibold tracking-tight text-slate-900">INHERIT</h1>
-            <p className="text-xs text-slate-500">
-              {user?.display_name} ({user?.email})
-            </p>
-          </div>
+    <div className="flex min-h-screen flex-col bg-[var(--bg-app)] text-[var(--text-primary)] md:flex-row">
+      {/* Mobile top bar */}
+      <div className="flex items-center justify-between border-b border-[var(--border-subtle)] bg-[var(--bg-sidebar)] px-4 py-3 md:hidden">
+        <div className="flex items-center gap-2.5">
           <button
             type="button"
-            onClick={logout}
-            title="Sign out"
-            className="rounded-md p-2 text-slate-500 hover:bg-slate-100 hover:text-slate-900"
+            aria-label={mobileMenuOpen ? "Close navigation" : "Open navigation"}
+            onClick={() => setMobileMenuOpen((v) => !v)}
+            className="rounded-md p-1.5 text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]"
           >
-            <LogOut className="h-4 w-4" />
+            {mobileMenuOpen ? <X className="h-5 w-5" /> : <Menu className="h-5 w-5" />}
           </button>
+          <div className="flex h-7 w-7 items-center justify-center rounded-lg bg-indigo-500 text-white">
+            <ShieldCheck className="h-4 w-4" />
+          </div>
+          <span className="text-sm font-semibold tracking-tight">INHERIT</span>
+        </div>
+        <div className="flex items-center gap-2">
+          <ThemeToggle compact />
+        </div>
+      </div>
+
+      <aside
+        className={`${
+          mobileMenuOpen ? "block" : "hidden"
+        } w-full shrink-0 border-b border-[var(--border-subtle)] bg-[var(--bg-sidebar)] p-4 md:flex md:flex-col md:border-b-0 md:border-r ${
+          sidebarCollapsed ? "md:w-[76px]" : "md:w-72"
+        } transition-all duration-150`}
+      >
+        <div className="mb-5 flex items-center justify-between gap-2">
+          <div className="flex min-w-0 items-center gap-2.5">
+            <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-indigo-500 text-white shadow-sm">
+              <ShieldCheck className="h-4 w-4" />
+            </div>
+            {!sidebarCollapsed && (
+              <div className="min-w-0">
+                <h1 className="truncate text-sm font-semibold tracking-tight text-slate-900">
+                  INHERIT
+                </h1>
+                <p className="truncate text-[11px] text-slate-500">
+                  {user?.display_name} ({user?.email})
+                </p>
+              </div>
+            )}
+          </div>
+          <div className="flex items-center gap-1">
+            <button
+              type="button"
+              onClick={() => setSidebarCollapsed((v) => !v)}
+              title={sidebarCollapsed ? "Expand sidebar" : "Collapse sidebar"}
+              aria-label={sidebarCollapsed ? "Expand sidebar" : "Collapse sidebar"}
+              className="hidden rounded-md p-1.5 text-slate-500 hover:bg-slate-100 hover:text-slate-900 md:inline-flex"
+            >
+              {sidebarCollapsed ? (
+                <PanelLeftOpen className="h-4 w-4" />
+              ) : (
+                <PanelLeftClose className="h-4 w-4" />
+              )}
+            </button>
+            <button
+              type="button"
+              onClick={logout}
+              title="Sign out"
+              className="rounded-md p-1.5 text-slate-500 hover:bg-slate-100 hover:text-slate-900"
+            >
+              <LogOut className="h-4 w-4" />
+            </button>
+          </div>
         </div>
 
-        <div className="mb-4">
+        <div className={`mb-4 ${sidebarCollapsed ? "md:hidden" : ""}`}>
           <div className="mb-1 flex items-center justify-between">
             <label className="block text-xs font-medium text-slate-500">
               Organization
@@ -282,7 +345,7 @@ export function WorkspacePage() {
           </select>
         </div>
 
-        <div className="mb-6">
+        <div className={`mb-6 ${sidebarCollapsed ? "md:hidden" : ""}`}>
           <div className="mb-1 flex items-center justify-between">
             <label className="block text-xs font-medium text-slate-500">
               Project
@@ -315,12 +378,14 @@ export function WorkspacePage() {
           </select>
         </div>
 
-        <nav className="space-y-4" aria-label="Project sections">
+        <nav className="flex-1 space-y-4 overflow-y-auto" aria-label="Project sections">
           {TAB_GROUPS.map((grp) => (
             <div key={grp.group}>
-              <div className="mb-1 px-2 text-[10px] font-semibold uppercase tracking-wider text-slate-400">
-                {grp.group}
-              </div>
+              {!sidebarCollapsed && (
+                <div className="mb-1 px-2 text-[10px] font-semibold uppercase tracking-wider text-slate-400">
+                  {grp.group}
+                </div>
+              )}
               <div className="space-y-0.5">
                 {grp.items.map((tab) => {
                   const Icon = tab.icon;
@@ -329,19 +394,23 @@ export function WorkspacePage() {
                     <button
                       key={tab.id}
                       type="button"
+                      title={tab.label}
                       onClick={() => {
                         setActionError(null);
                         setActionNotice(null);
                         setActiveTab(tab.id);
+                        setMobileMenuOpen(false);
                       }}
-                      className={`flex w-full items-center gap-2.5 rounded-lg px-3 py-1.5 text-left text-sm transition ${
+                      className={`flex w-full items-center gap-2.5 rounded-lg px-2.5 py-1.5 text-left text-sm transition ${
+                        sidebarCollapsed ? "md:justify-center" : ""
+                      } ${
                         active
-                          ? "bg-slate-900 font-medium text-white"
+                          ? "bg-indigo-50 font-medium text-indigo-700 ring-1 ring-inset ring-indigo-200 dark:bg-indigo-500/15 dark:text-indigo-300 dark:ring-indigo-500/30"
                           : "text-slate-600 hover:bg-slate-100 hover:text-slate-900"
                       }`}
                     >
                       <Icon className="h-4 w-4 shrink-0" />
-                      {tab.label}
+                      {!sidebarCollapsed && <span className="truncate">{tab.label}</span>}
                     </button>
                   );
                 })}
@@ -351,7 +420,7 @@ export function WorkspacePage() {
         </nav>
 
         {(notificationsQuery.data ?? []).length > 0 && (
-          <div className="mt-6 border-t border-slate-200 pt-4">
+          <div className={`mt-6 border-t border-slate-200 pt-4 ${sidebarCollapsed ? "md:hidden" : ""}`}>
             <div className="mb-2 flex items-center justify-between">
               <h2 className="text-xs font-semibold uppercase tracking-wider text-slate-400">
                 Notifications
@@ -405,7 +474,30 @@ export function WorkspacePage() {
         )}
       </aside>
 
-      <main className="flex-1 p-6 md:p-8">
+      <div className="flex min-w-0 flex-1 flex-col">
+        <header className="sticky top-0 z-10 hidden items-center justify-between border-b border-[var(--border-subtle)] bg-[var(--bg-header)] px-6 py-3 backdrop-blur-md md:flex">
+          <div className="flex min-w-0 items-center gap-2 text-xs text-[var(--text-muted)]">
+            <span className="truncate font-medium text-[var(--text-secondary)]">
+              {activeOrg?.name ?? "Workspace"}
+            </span>
+            <ChevronRight className="h-3.5 w-3.5 shrink-0 opacity-60" />
+            <span className="truncate font-semibold text-[var(--text-primary)]">
+              {activeTabMeta?.label ?? "Overview"}
+            </span>
+          </div>
+          <div className="flex items-center gap-2.5">
+            {unreadNotifCount > 0 && (
+              <span className="inline-flex items-center gap-1 rounded-full border border-sky-200 bg-sky-50 px-2.5 py-0.5 text-[11px] font-medium text-sky-800">
+                <Bell className="h-3 w-3" />
+                {unreadNotifCount}
+              </span>
+            )}
+            {activeProject?.role && <StatusBadge value={activeProject.role} />}
+            <ThemeToggle />
+          </div>
+        </header>
+
+        <main className="mx-auto w-full max-w-7xl flex-1 p-4 sm:p-6 md:p-8">
         {actionError && (
           <div
             role="alert"
@@ -769,7 +861,8 @@ export function WorkspacePage() {
             )}
           </div>
         )}
-      </main>
+        </main>
+      </div>
     </div>
   );
 }

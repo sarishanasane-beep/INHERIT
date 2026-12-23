@@ -118,6 +118,10 @@ class RetrievalHit(BaseModel):
     full_excerpt: str | None = None
 
 
+DEFAULT_MAX_CHUNKS_PER_SOURCE = 4
+_SECTION_NUM_QUERY_RE = re.compile(r"\bsection\s+(\d+(?:\.\d+)?)\b", re.IGNORECASE)
+
+
 def _tokenize(text: str) -> list[str]:
     return [tok for tok in _TOKEN_RE.findall(text.lower()) if tok not in _STOPWORDS]
 
@@ -127,6 +131,63 @@ def _score_text(query_tokens: list[str], text: str) -> int:
         return 0
     doc_tokens = set(_TOKEN_RE.findall(text.lower()))
     return sum(1 for tok in query_tokens if tok in doc_tokens)
+
+
+def _score_chunk(
+    query_tokens: list[str],
+    raw_query: str,
+    title: str,
+    section_title: str | None,
+    content: str,
+) -> int:
+    """Rank chunks using token overlap, heading matches, section numbers, and phrase matches."""
+    if not query_tokens:
+        return 0
+    combined = f"{title} {section_title or ''} {content}"
+    lowered = combined.lower()
+    score = _score_text(query_tokens, combined)
+    if score == 0:
+        return 0
+
+    # Boost matches appearing inside explicit section title metadata
+    if section_title:
+        heading_hits = _score_text(query_tokens, section_title)
+        score += heading_hits * 2
+
+    # Boost explicit section-number requests (e.g. "Section 25", "Section 30", "Section 46")
+    requested_sections = _SECTION_NUM_QUERY_RE.findall(raw_query or "")
+    for sec_num in requested_sections:
+        esc = re.escape(sec_num)
+        if re.search(rf"(?:^|\n|\s){esc}\.\s+[A-Z]", content):
+            score += 8
+        elif re.search(rf"\bsection\s+{esc}\b", lowered):
+            score += 5
+        elif section_title and re.search(rf"\b{esc}\b", section_title):
+            score += 6
+
+    # Boost consecutive multi-word phrases from query tokens (e.g. "feasibility spike", "architectural approach")
+    if len(query_tokens) >= 2:
+        for i in range(len(query_tokens) - 1):
+            phrase = f"{query_tokens[i]} {query_tokens[i + 1]}"
+            if phrase in lowered:
+                score += 4
+
+    return score
+
+
+def _is_near_duplicate_chunk(candidate_text: str, selected_texts: list[str]) -> bool:
+    """Avoid filling the evidence pack with near-identical chunk text."""
+    cand_tokens = set(_TOKEN_RE.findall(candidate_text.lower()))
+    if not cand_tokens:
+        return False
+    for prev in selected_texts:
+        prev_tokens = set(_TOKEN_RE.findall(prev.lower()))
+        if not prev_tokens:
+            continue
+        union_size = len(cand_tokens | prev_tokens)
+        if union_size > 0 and (len(cand_tokens & prev_tokens) / union_size) >= 0.90:
+            return True
+    return False
 
 
 def _format_chunk_location(chunk: SourceChunk) -> str | None:
@@ -217,6 +278,8 @@ def collect_project_evidence_candidates(
     include_superseded: bool = False,
     include_private_user_ai: bool = False,
     limit: int = 30,
+    max_chunks_per_source: int = DEFAULT_MAX_CHUNKS_PER_SOURCE,
+    raw_query: str | None = None,
 ) -> tuple[list[RetrievalHit], list[dict[str, str]]]:
     """Retrieve permitted project evidence candidates plus sanitized exclusion diagnostics."""
     tokens = tokens_override if tokens_override is not None else _tokenize(query)
@@ -298,30 +361,60 @@ def collect_project_evidence_candidates(
             if not src.chunker_version or ch.chunker_version == src.chunker_version
         ]
         if src_chunks:
-            best_chunk: SourceChunk | None = None
-            best_score = 0
+            scored_chunks: list[tuple[int, int, SourceChunk]] = []
             for ch in src_chunks:
-                ch_score = _score_text(tokens, f"{src.title} {ch.section_title or ''} {ch.content}")
-                if ch_score > best_score:
-                    best_score = ch_score
-                    best_chunk = ch
-            if best_chunk is not None and best_score > 0:
+                ch_score = _score_chunk(
+                    tokens,
+                    raw_query or query,
+                    src.title,
+                    ch.section_title,
+                    ch.content or "",
+                )
+                if ch_score > 0:
+                    scored_chunks.append((ch_score, ch.chunk_index, ch))
+            scored_chunks.sort(key=lambda item: (-item[0], item[1]))
+
+            selected_chunks: list[tuple[int, SourceChunk]] = []
+            selected_indices: set[int] = set()
+            selected_texts: list[str] = []
+            cap = max(1, max_chunks_per_source)
+            for ch_score, ch_idx, ch in scored_chunks:
+                if len(selected_chunks) >= cap:
+                    break
+                if _is_near_duplicate_chunk(ch.content or "", selected_texts):
+                    continue
+                selected_chunks.append((ch_score, ch))
+                selected_indices.add(ch_idx)
+                selected_texts.append(ch.content or "")
+
+            # For explicit section queries, include the immediate continuation chunk if space permits
+            if selected_chunks and _SECTION_NUM_QUERY_RE.search(raw_query or query) and len(selected_chunks) < cap:
+                top_score, top_chunk = selected_chunks[0]
+                next_idx = top_chunk.chunk_index + 1
+                if next_idx not in selected_indices:
+                    chunk_by_idx = {ch.chunk_index: ch for ch in src_chunks}
+                    nxt = chunk_by_idx.get(next_idx)
+                    if nxt is not None and not _is_near_duplicate_chunk(nxt.content or "", selected_texts):
+                        selected_chunks.append((max(1, top_score - 1), nxt))
+                        selected_indices.add(next_idx)
+
+            for ch_score, ch in selected_chunks:
                 hits.append(
                     RetrievalHit(
                         record_type="source",
                         record_id=src.id,
                         title=src.title,
-                        snippet=best_chunk.content[:320],
-                        full_excerpt=best_chunk.content[:1200],
-                        score=_apply_boost("source", best_score),
+                        snippet=ch.content[:320],
+                        full_excerpt=ch.content[:1400],
+                        score=_apply_boost("source", ch_score),
                         origin=src.origin,
                         validation_status="verified_against_source" if doc is None or doc.scan_status == "clean" else None,
                         source_id=src.id,
-                        chunk_id=best_chunk.id,
+                        chunk_id=ch.id,
                         document_id=doc_id,
                         document_version=doc_ver,
-                        location_label=_format_chunk_location(best_chunk),
-                        checksum_or_version=best_chunk.content_checksum or checksum_ref,
+                        location_label=_format_chunk_location(ch),
+                        checksum_or_version=ch.content_checksum or checksum_ref,
                     )
                 )
         else:
@@ -862,13 +955,16 @@ def collect_project_evidence_candidates(
                     )
                 )
 
-    # Deduplicate and sort deterministically by descending score, then type and id
-    deduped: dict[tuple[str, str], RetrievalHit] = {}
+    # Deduplicate by (record_type, record_id, chunk_id) so distinct chunks from one source survive
+    deduped: dict[tuple[str, str, str], RetrievalHit] = {}
     for h in hits:
-        key = (h.record_type, h.record_id)
+        key = (h.record_type, h.record_id, h.chunk_id or "")
         if key not in deduped or h.score > deduped[key].score:
             deduped[key] = h
-    sorted_hits = sorted(deduped.values(), key=lambda h: (-h.score, h.record_type, h.record_id))
+    sorted_hits = sorted(
+        deduped.values(),
+        key=lambda h: (-h.score, h.record_type, h.record_id, h.chunk_id or ""),
+    )
     return sorted_hits[:limit], excluded_notes
 
 

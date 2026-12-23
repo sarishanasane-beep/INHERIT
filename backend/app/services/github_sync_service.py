@@ -691,6 +691,29 @@ def execute_repository_sync(
     repo.connection_status = "syncing"
     db.flush()
 
+    existing_commits_meta = db.execute(
+        select(RepositoryCommit.sha, RepositoryCommit.raw_metadata_json).where(
+            RepositoryCommit.organization_id == organization_id,
+            RepositoryCommit.project_id == project_id,
+            RepositoryCommit.project_repository_id == repo.id,
+        )
+    ).all()
+    known_commit_shas: set[str] = set()
+    pending_commit_shas: list[str] = []
+    for c_sha, raw_meta in existing_commits_meta:
+        try:
+            meta_obj = json.loads(raw_meta or "{}")
+        except ValueError:
+            meta_obj = {}
+        is_settled = isinstance(meta_obj, dict) and (
+            meta_obj.get("detail_complete") is True or meta_obj.get("bounded_complete") is True
+        )
+        if is_settled:
+            known_commit_shas.add(str(c_sha))
+        else:
+            # Includes explicit incomplete rows and legacy unset/NULL records.
+            pending_commit_shas.append(str(c_sha))
+
     client = PublicGitHubClient(settings=cfg, transport=transport)
     try:
         payload = client.sync_repository(
@@ -699,6 +722,8 @@ def execute_repository_sync(
             etag_commits=repo.etag_commits,
             etag_pulls=repo.etag_pulls,
             cursor_sha=repo.sync_cursor_sha,
+            known_commit_shas=known_commit_shas,
+            pending_commit_shas=pending_commit_shas,
         )
     except AppError as exc:
         run.status = "failed"
@@ -717,8 +742,9 @@ def execute_repository_sync(
     repo.full_name = payload.repo.full_name[:285]
     repo.default_branch = payload.repo.default_branch[:128]
     repo.description = payload.repo.description
-    repo.etag_commits = payload.etag_commits
-    repo.etag_pulls = payload.etag_pulls
+    if not payload.partial:
+        repo.etag_commits = payload.etag_commits
+        repo.etag_pulls = payload.etag_pulls
     repo.metadata_json = json.dumps(
         {
             "stargazers_count": payload.repo.stargazers_count,
@@ -734,9 +760,9 @@ def execute_repository_sync(
         conn = db.get(IntegrationConnection, repo.integration_connection_id)
         if conn is not None:
             conn.branch = repo.default_branch
-            conn.status = "synced"
+            conn.status = "partial" if payload.partial else "synced"
             conn.last_synced_at = utc_now()
-            conn.last_error = None
+            conn.last_error = ("; ".join(payload.warnings)[:500] if payload.warnings else None) if payload.partial else None
 
     # Preload project knowledge targets once for deterministic suggestion matching
     tasks = list(
@@ -790,6 +816,19 @@ def execute_repository_sync(
     files_saved = 0
 
     for c_sum in payload.commits:
+        existing_c = db.scalar(
+            select(RepositoryCommit).where(
+                RepositoryCommit.organization_id == organization_id,
+                RepositoryCommit.project_id == project_id,
+                RepositoryCommit.project_repository_id == repo.id,
+                RepositoryCommit.sha == c_sum.sha,
+            )
+        )
+        if existing_c is not None and not c_sum.files:
+            # Preserve existing files/tags whether skipped (detail_complete=True) or interrupted (detail_complete=False).
+            commits_saved += 1
+            continue
+
         commit_cats: set[str] = set()
         file_paths: list[str] = []
         for fsum in c_sum.files:
@@ -813,14 +852,6 @@ def execute_repository_sync(
             external_ref=f"gh_commit:{repo.id}:{c_sum.sha}",
         )
 
-        existing_c = db.scalar(
-            select(RepositoryCommit).where(
-                RepositoryCommit.organization_id == organization_id,
-                RepositoryCommit.project_id == project_id,
-                RepositoryCommit.project_repository_id == repo.id,
-                RepositoryCommit.sha == c_sum.sha,
-            )
-        )
         if existing_c is None:
             commit_row = RepositoryCommit(
                 organization_id=organization_id,
@@ -840,7 +871,14 @@ def execute_repository_sync(
                 changed_files_count=len(c_sum.files),
                 classification_tags_json=json.dumps(tags),
                 source_record_id=src.id,
-                raw_metadata_json=json.dumps({"branch": repo.default_branch}),
+                raw_metadata_json=json.dumps(
+                    {
+                        "branch": repo.default_branch,
+                        "detail_complete": c_sum.detail_complete,
+                        "bounded_complete": c_sum.bounded_complete,
+                        "total_files_available": c_sum.total_files_available,
+                    }
+                ),
             )
             db.add(commit_row)
             db.flush()
@@ -849,6 +887,14 @@ def execute_repository_sync(
             commit_row.changed_files_count = max(commit_row.changed_files_count, len(c_sum.files))
             commit_row.classification_tags_json = json.dumps(tags)
             commit_row.source_record_id = src.id
+            commit_row.raw_metadata_json = json.dumps(
+                {
+                    "branch": repo.default_branch,
+                    "detail_complete": c_sum.detail_complete,
+                    "bounded_complete": c_sum.bounded_complete,
+                    "total_files_available": c_sum.total_files_available,
+                }
+            )
             db.flush()
         commits_saved += 1
 
@@ -1013,14 +1059,39 @@ def execute_repository_sync(
                 evidence_source_ids=list(sug["evidence_source_ids"]),  # type: ignore[arg-type]
             )
 
-    if payload.commits:
+    # Re-check whether any commit in this tenant's repo still lacks detail_complete=True.
+    remaining_incomplete = 0
+    for _, raw_meta in db.execute(
+        select(RepositoryCommit.sha, RepositoryCommit.raw_metadata_json).where(
+            RepositoryCommit.organization_id == organization_id,
+            RepositoryCommit.project_id == project_id,
+            RepositoryCommit.project_repository_id == repo.id,
+        )
+    ).all():
+        try:
+            meta_obj = json.loads(raw_meta or "{}")
+        except ValueError:
+            meta_obj = {}
+        if not (
+            isinstance(meta_obj, dict)
+            and (meta_obj.get("detail_complete") is True or meta_obj.get("bounded_complete") is True)
+        ):
+            remaining_incomplete += 1
+
+    effective_partial = payload.partial or remaining_incomplete > 0
+    if payload.commits and not effective_partial and not payload.not_modified:
         repo.sync_cursor_sha = payload.commits[0].sha
     now_ts = utc_now()
     repo.last_synced_at = now_ts
     repo.last_error = "; ".join(payload.warnings)[:500] if payload.warnings else None
-    repo.connection_status = "partial" if payload.partial else "synced"
+    repo.connection_status = "partial" if effective_partial else "synced"
+    if repo.integration_connection_id:
+        conn_final = db.get(IntegrationConnection, repo.integration_connection_id)
+        if conn_final is not None:
+            conn_final.status = repo.connection_status
+            conn_final.last_error = repo.last_error
 
-    run.status = "partial" if payload.partial else "succeeded"
+    run.status = "partial" if effective_partial else "succeeded"
     run.commits_fetched = commits_saved
     run.pulls_fetched = prs_saved
     run.files_processed = files_saved

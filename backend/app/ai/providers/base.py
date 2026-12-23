@@ -21,6 +21,23 @@ SchemaT = TypeVar("SchemaT", bound=BaseModel)
 class AIProviderError(Exception):
     """Base error raised when an AI provider operation fails safely."""
 
+    def __init__(
+        self,
+        message: str,
+        *,
+        error_category: str = "provider_error",
+        status_code: int | None = None,
+        upstream_error_code: str | None = None,
+        request_id: str | None = None,
+        user_message: str | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.error_category = error_category
+        self.status_code = status_code
+        self.upstream_error_code = upstream_error_code
+        self.request_id = request_id
+        self.user_message = user_message
+
 
 class AIProviderNotConfiguredError(AIProviderError):
     """Raised when an AI provider lacks verified configuration or credentials."""

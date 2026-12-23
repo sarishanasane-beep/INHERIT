@@ -2,10 +2,311 @@
 @tailwind components;
 @tailwind utilities;
 
-:root {
-  color-scheme: light;
+/* ============================================================================
+   INHERIT DESIGN TOKEN SYSTEM (Dark Default + Full Light Mode)
+   ============================================================================ */
+
+:root,
+[data-theme="dark"] {
+  color-scheme: dark;
+  --bg-app: #09090b;
+  --bg-sidebar: #0d0d11;
+  --bg-header: rgba(13, 13, 17, 0.85);
+  --bg-surface: #121218;
+  --bg-surface-secondary: #18181f;
+  --bg-elevated: #1e1e27;
+  --bg-hover: #20202a;
+  --bg-active: rgba(99, 102, 241, 0.14);
+  --border-subtle: #23232c;
+  --border-default: #2e2e3a;
+  --border-focus: #6366f1;
+  --text-primary: #f4f4f5;
+  --text-secondary: #c4c4cf;
+  --text-muted: #8b8b99;
+  --accent: #6366f1;
+  --accent-hover: #818cf8;
+  --accent-fg: #ffffff;
+  --accent-soft: rgba(99, 102, 241, 0.14);
+  --ring-focus: rgba(99, 102, 241, 0.35);
 }
 
+[data-theme="light"] {
+  color-scheme: light;
+  --bg-app: #f8fafc;
+  --bg-sidebar: #ffffff;
+  --bg-header: rgba(255, 255, 255, 0.88);
+  --bg-surface: #ffffff;
+  --bg-surface-secondary: #f1f5f9;
+  --bg-elevated: #ffffff;
+  --bg-hover: #f1f5f9;
+  --bg-active: #eef2ff;
+  --border-subtle: #e2e8f0;
+  --border-default: #cbd5e1;
+  --border-focus: #4f46e5;
+  --text-primary: #0f172a;
+  --text-secondary: #334155;
+  --text-muted: #64748b;
+  --accent: #4f46e5;
+  --accent-hover: #4338ca;
+  --accent-fg: #ffffff;
+  --accent-soft: #eef2ff;
+  --ring-focus: rgba(79, 70, 229, 0.25);
+}
+
+html,
 body {
+  background-color: var(--bg-app);
+  color: var(--text-primary);
   font-family: Inter, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  transition: background-color 160ms ease, color 160ms ease;
+}
+
+/* Subtle refined scrollbars */
+::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+::-webkit-scrollbar-thumb {
+  background: var(--border-default);
+  border-radius: 9999px;
+}
+::-webkit-scrollbar-thumb:hover {
+  background: var(--text-muted);
+}
+
+/* Global accessible focus ring */
+:focus-visible {
+  outline: 2px solid var(--border-focus);
+  outline-offset: 2px;
+}
+
+/* ============================================================================
+   COHESIVE DARK-THEME SURFACE & TEXT ADAPTATION
+   Ensures all 17 existing workspace panels, tables, modals, and forms render
+   with crisp Linear/Vercel-inspired contrast in dark mode without duplicating
+   component trees or breaking light mode / E2E selectors.
+   ============================================================================ */
+
+[data-theme="dark"] .bg-slate-50,
+[data-theme="dark"] .bg-slate-50\/30,
+[data-theme="dark"] .bg-slate-50\/40,
+[data-theme="dark"] .bg-slate-50\/50,
+[data-theme="dark"] .bg-slate-50\/60,
+[data-theme="dark"] .bg-slate-50\/70,
+[data-theme="dark"] .bg-slate-50\/80,
+[data-theme="dark"] .bg-slate-50\/90 {
+  background-color: var(--bg-app) !important;
+}
+
+[data-theme="dark"] .bg-white,
+[data-theme="dark"] .bg-white\/60,
+[data-theme="dark"] .bg-white\/70,
+[data-theme="dark"] .bg-white\/80,
+[data-theme="dark"] .bg-white\/90 {
+  background-color: var(--bg-surface) !important;
+}
+
+[data-theme="dark"] .bg-slate-100,
+[data-theme="dark"] .bg-slate-200 {
+  background-color: var(--bg-surface-secondary) !important;
+}
+
+[data-theme="dark"] .bg-indigo-100 {
+  background-color: rgba(99, 102, 241, 0.2) !important;
+}
+[data-theme="dark"] .bg-sky-100 {
+  background-color: rgba(14, 165, 233, 0.18) !important;
+}
+[data-theme="dark"] .bg-emerald-100 {
+  background-color: rgba(16, 185, 129, 0.18) !important;
+}
+[data-theme="dark"] .bg-amber-100 {
+  background-color: rgba(245, 158, 11, 0.18) !important;
+}
+[data-theme="dark"] .bg-rose-100 {
+  background-color: rgba(244, 63, 94, 0.18) !important;
+}
+
+[data-theme="dark"] .bg-slate-900 {
+  background-color: var(--accent) !important;
+  color: #ffffff !important;
+}
+
+[data-theme="dark"] .hover\:bg-slate-800:hover {
+  background-color: var(--accent-hover) !important;
+}
+
+[data-theme="dark"] .hover\:bg-slate-100:hover,
+[data-theme="dark"] .hover\:bg-slate-50:hover {
+  background-color: var(--bg-hover) !important;
+}
+
+[data-theme="dark"] .border-slate-200,
+[data-theme="dark"] .border-slate-100 {
+  border-color: var(--border-subtle) !important;
+}
+
+[data-theme="dark"] .border-slate-300,
+[data-theme="dark"] .border-slate-400 {
+  border-color: var(--border-default) !important;
+}
+
+[data-theme="dark"] .divide-slate-200 > :not([hidden]) ~ :not([hidden]),
+[data-theme="dark"] .divide-slate-100 > :not([hidden]) ~ :not([hidden]) {
+  border-color: var(--border-subtle) !important;
+}
+
+[data-theme="dark"] .text-slate-900,
+[data-theme="dark"] .text-slate-800 {
+  color: var(--text-primary) !important;
+}
+
+[data-theme="dark"] .text-slate-700,
+[data-theme="dark"] .text-slate-600 {
+  color: var(--text-secondary) !important;
+}
+
+[data-theme="dark"] .text-slate-500,
+[data-theme="dark"] .text-slate-400 {
+  color: var(--text-muted) !important;
+}
+
+[data-theme="dark"] .hover\:text-slate-900:hover,
+[data-theme="dark"] .hover\:text-slate-800:hover {
+  color: #ffffff !important;
+}
+
+/* Form controls in dark mode */
+[data-theme="dark"] input:not([type="checkbox"]):not([type="radio"]):not([type="range"]),
+[data-theme="dark"] select,
+[data-theme="dark"] textarea {
+  background-color: #0e0e13 !important;
+  color: var(--text-primary) !important;
+  border-color: var(--border-default) !important;
+}
+
+[data-theme="dark"] input::placeholder,
+[data-theme="dark"] textarea::placeholder {
+  color: #6b6b7a !important;
+}
+
+[data-theme="dark"] input:focus,
+[data-theme="dark"] select:focus,
+[data-theme="dark"] textarea:focus {
+  border-color: var(--border-focus) !important;
+  box-shadow: 0 0 0 3px var(--ring-focus);
+}
+
+/* Semantic tinted alert/callout surfaces in dark mode */
+[data-theme="dark"] .bg-emerald-50 {
+  background-color: rgba(16, 185, 129, 0.1) !important;
+}
+[data-theme="dark"] .border-emerald-200 {
+  border-color: rgba(16, 185, 129, 0.28) !important;
+}
+[data-theme="dark"] .text-emerald-800,
+[data-theme="dark"] .text-emerald-900,
+[data-theme="dark"] .text-emerald-950,
+[data-theme="dark"] .text-emerald-700 {
+  color: #6ee7b7 !important;
+}
+
+[data-theme="dark"] .bg-amber-50 {
+  background-color: rgba(245, 158, 11, 0.1) !important;
+}
+[data-theme="dark"] .border-amber-200,
+[data-theme="dark"] .border-amber-300 {
+  border-color: rgba(245, 158, 11, 0.3) !important;
+}
+[data-theme="dark"] .text-amber-800,
+[data-theme="dark"] .text-amber-900,
+[data-theme="dark"] .text-amber-950,
+[data-theme="dark"] .text-amber-700 {
+  color: #fcd34d !important;
+}
+
+[data-theme="dark"] .bg-rose-50 {
+  background-color: rgba(244, 63, 94, 0.1) !important;
+}
+[data-theme="dark"] .border-rose-200,
+[data-theme="dark"] .border-rose-300 {
+  border-color: rgba(244, 63, 94, 0.3) !important;
+}
+[data-theme="dark"] .text-rose-800,
+[data-theme="dark"] .text-rose-900,
+[data-theme="dark"] .text-rose-950,
+[data-theme="dark"] .text-rose-700 {
+  color: #fda4af !important;
+}
+
+[data-theme="dark"] .bg-sky-50 {
+  background-color: rgba(14, 165, 233, 0.1) !important;
+}
+[data-theme="dark"] .border-sky-200,
+[data-theme="dark"] .border-sky-300 {
+  border-color: rgba(14, 165, 233, 0.3) !important;
+}
+[data-theme="dark"] .text-sky-800,
+[data-theme="dark"] .text-sky-900,
+[data-theme="dark"] .text-sky-950,
+[data-theme="dark"] .text-sky-700 {
+  color: #bae6fd !important;
+}
+
+[data-theme="dark"] .bg-indigo-50 {
+  background-color: rgba(99, 102, 241, 0.13) !important;
+}
+[data-theme="dark"] .border-indigo-200,
+[data-theme="dark"] .border-indigo-300 {
+  border-color: rgba(99, 102, 241, 0.32) !important;
+}
+[data-theme="dark"] .text-indigo-800,
+[data-theme="dark"] .text-indigo-900,
+[data-theme="dark"] .text-indigo-950,
+[data-theme="dark"] .text-indigo-700 {
+  color: #c7d2fe !important;
+}
+
+/* Code blocks & preformatted text */
+[data-theme="dark"] pre,
+[data-theme="dark"] code {
+  border-color: var(--border-subtle);
+}
+
+/* Elevated modals / popovers / shadows */
+[data-theme="dark"] .shadow-sm {
+  box-shadow: 0 1px 2px 0 rgba(0, 0, 0, 0.45) !important;
+}
+[data-theme="dark"] .shadow,
+[data-theme="dark"] .shadow-md,
+[data-theme="dark"] .shadow-lg {
+  box-shadow: 0 12px 32px -8px rgba(0, 0, 0, 0.65) !important;
+}
+
+/* Subtle ambient glow for auth page */
+.inherit-auth-backdrop {
+  background-color: var(--bg-app);
+  background-image: radial-gradient(
+    ellipse 60% 45% at 50% 0%,
+    rgba(99, 102, 241, 0.14),
+    transparent 70%
+  );
+}
+[data-theme="light"] .inherit-auth-backdrop {
+  background-image: radial-gradient(
+    ellipse 60% 45% at 50% 0%,
+    rgba(79, 70, 229, 0.08),
+    transparent 70%
+  );
+}
+
+/* Prevent horizontal overflow across mobile/tablet viewports */
+html,
+body,
+#root {
+  max-width: 100vw;
+  overflow-x: hidden;
 }
